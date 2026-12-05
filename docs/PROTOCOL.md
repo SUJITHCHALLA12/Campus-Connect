@@ -399,7 +399,9 @@ authentication yet).
     removes it. Force-stop the app → reopen → the service is
     running again (self-heal) when the mode was left on.
 25. Stranger prompt (v0.15): on two phones with NO existing 1:1
-    conversation between them, bring them in range — the
+    conversation between them AND no group they are both in
+    (a shared group makes the peer known — item 31), bring them
+    in range — the
     receiving phone shows an Accept / Reject / Block prompt
     naming the requester, and the requester shows a connection
     that does not complete. Before any decision, have the
@@ -430,3 +432,14 @@ authentication yet).
     as in items 25–28; the v0.14 phone sees only a slow or failed
     connection for held / rejected links (no crash, no wedge),
     and after acceptance the two chat normally.
+31. Group co-member (v0.15.1): on two phones that share a group
+    but have NO 1:1 conversation with each other, bring them in
+    range — NO prompt appears on either phone; the link
+    completes and the co-member's group messages land normally,
+    and a 1:1 message from them is delivered like any known
+    contact's (no conversation row existed before it — the chat
+    is created by the message itself, as usual). Then block the
+    co-member (from the group member's row): despite the shared
+    group, their group packets and 1:1 messages stop landing.
+    Unblock them: straight through again while the group is
+    still shared.

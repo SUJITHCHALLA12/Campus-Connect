@@ -1,17 +1,13 @@
 name: campus_connect
 description: Campus Connect — nearby-first campus messaging over Bluetooth Low Energy.
 publish_to: 'none'
-# Versioning: one bump per milestone (0.15.0+14 = peer
-# admission + blocking). The Build APK workflow watches this file (docs-only
+# Versioning: one bump per milestone (0.15.1+15 = group
+# co-members count as known to the peer gate). The Build APK workflow watches this file (docs-only
 # pushes don't trigger it), so a comment touch here is also how a
 # solo rebuild is triggered when the 'latest' release asset must
 # settle on the final tree after batched pushes — concurrent runs
 # race the shared release and the last finisher wins the asset.
-# (Solo-rebuild touch for v0.15.0+14: the three v0.15 pushes raced
-# the release asset and the batch-2 tree's build (pubspec still
-# 0.14.0+13) published last; this comment-only change re-runs
-# Build APK alone on the final tree. No code or version change.)
-version: 0.15.0+14
+version: 0.15.1+15
 
 environment:
   sdk: ^3.6.0

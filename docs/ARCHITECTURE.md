@@ -13,7 +13,7 @@
 | 7 | **M2 encryption: static X25519 identity keys + per-conversation AES-GCM (v0.11)** | One long-term identity key pair per install (private key in the platform keystore); HELLO carries the public key; the pairwise conversation key is HKDF-SHA256 over the ECDH secret. Static keys keep the exchange to zero extra round-trips and let the fast file paths encrypt to offline peers; the cost — no forward secrecy, no key authentication — is recorded in the M2 section, not hidden. |
 | 8 | **Chat interaction layer rides the existing packets + one new `read` packet (v0.12)** | WhatsApp-style interactions (reactions, edits, deletes, replies, forwards) already had packets; v0.12 adds only the read receipt to the wire. Everything else — star, pin, archive, mute, mark-unread, multi-select, search, unread divider — is local state (DB schema v6), so it works with any peer build and never touches the protocol. Deletes became tombstones so both sides render the deletion in place. Group read receipts go to the author only and the first one flips the tick (no per-member read state in v1). |
 | 9 | **Background operation: native foreground service + one shared cached engine (v0.13)** | A hand-written `connectedDevice` foreground service holds the process at foreground priority so the existing single Flutter engine keeps its BLE stack alive — no second engine, no second GATT stack, no new plugin (the WifiDirectHelper precedent). After a reboot or process kill the service revives the same engine headlessly (`backgroundMain` entrypoint, FlutterEngineCache) and the UI later attaches to it. The alternative — a background-isolate plugin running its own BLE stack — was rejected: two engines cannot share one radio coherently. |
-| 10 | **Peer admission at the HELLO handshake + persistent blocklist (v0.15)** | A stranger's link is frozen mid-handshake — before the key exchange completes and before any packet is handled — until the user accepts, rejects or blocks; known peers (an existing conversation) are untouched, and no new packet type was added, so pre-v0.15 peers can't be wedged by the flow (they just see a connection that completes only on acceptance, or never completes). Blocking is a transport-level drop keyed by user id (plus the repository boundary for the out-of-band fast file paths), persisted in a new `blocked_peers` table (schema v7); history is never deleted. The policy itself lives in a pure-Dart `PeerGate` so the whole decision table is unit-tested without a radio. |
+| 10 | **Peer admission at the HELLO handshake + persistent blocklist (v0.15)** | A stranger's link is frozen mid-handshake — before the key exchange completes and before any packet is handled — until the user accepts, rejects or blocks; known peers (an existing conversation) are untouched, and no new packet type was added, so pre-v0.15 peers can't be wedged by the flow (they just see a connection that completes only on acceptance, or never completes). Blocking is a transport-level drop keyed by user id (plus the repository boundary for the out-of-band fast file paths), persisted in a new `blocked_peers` table (schema v7); history is never deleted. The policy itself lives in a pure-Dart `PeerGate` so the whole decision table is unit-tested without a radio. **Refined in v0.15.1 (Sujith's call: "anyone in group is fine"): sharing at least one group also counts as known. The check is a live lookup evaluated at connect time against the current group list — it creates no conversation row — so a peer whose last shared group stops listing them needs approval again; a block still overrides co-membership.** |
 
 ## Component map
 
@@ -461,13 +461,15 @@ puts a decision at the one moment both sides already share: the
 HELLO handshake. The wire protocol is unchanged — no new packet
 types, no new fields.
 
-**The gate.** `PeerGate` (lib/ble/peer_gate.dart) holds three
-sets — known user ids, blocked user ids, and a reject-cooldown
-map — and answers one question per peer: *known* (a conversation
-row exists), *blocked*, *rejected* (inside the 10-minute
-cooldown), or *needsApproval*. The repository seeds known/blocked
-from the database at startup and keeps them in step; the gate is
-pure Dart and fully unit-tested (test/peer_gate_test.dart).
+**The gate.** `PeerGate` (lib/ble/peer_gate.dart) holds two
+sets — known user ids, blocked user ids — plus a reject-cooldown
+map, and answers one question per peer: *known*, *blocked*,
+*rejected* (inside the 10-minute cooldown), or *needsApproval*.
+"Known" means a conversation row exists — or, since v0.15.1, the
+peer shares at least one group with us (see below). The
+repository seeds known/blocked from the database at startup and
+keeps them in step, and supplies the live group lookup; the gate
+is pure Dart and fully unit-tested (test/peer_gate_test.dart).
 
 **Where it bites.** Both roles learn the peer's user id from
 HELLO — the peripheral from the first RX write, the central from
@@ -501,10 +503,26 @@ block. Sending to a peer whose request is still held counts as
 accepting them (writing first is its own decision), so the
 nearby-list flow can't deadlock against the prompt.
 
+**Group co-members (v0.15.1).** Sujith's call — "anyone in
+group is fine": a peer who shares at least one group with us is
+*known*, with no prompt, and their group and 1:1 packets flow
+like any existing contact's. This is deliberately a **live
+lookup, not a state**: the repository hands the gate a closure
+over its current group list (`sharesGroupWith`), consulted on
+every admission check at connect time. Co-membership therefore
+creates **no conversation row** and is never copied into the
+known set — it lasts exactly as long as the membership does. If
+the last shared group stops listing the peer (they were removed,
+or the group is gone) and no 1:1 conversation exists, the peer
+is a stranger again and the next link prompts. A block still
+beats co-membership: the gate checks the blocked set before the
+group lookup, so blocking a group member stops everything from
+them — group traffic included — until they are unblocked.
+
 **Unblock** (Profile → Blocked peers, or any Block surface)
 deletes the row; the peer returns to whatever they were —
-straight through if a conversation exists, a stranger who will
-be asked about if not.
+straight through if a conversation (or, since v0.15.1, a shared
+group) exists, a stranger who will be asked about if not.
 
 **Mixed versions.** A pre-v0.15 peer has no gate: to them, a held
 link looks like a slow handshake and a rejected one like a
@@ -562,6 +580,11 @@ pre-v0.15 phone gates on its own side exactly as above.
   Blocking persists (schema v7 `blocked_peers`) and drops the
   peer's packets everywhere, history kept. See "Peer admission
   & blocking" above.
+- **Group members count as known (DONE, v0.15.1):** policy
+  refinement to the v0.15 gate — a peer sharing any group with
+  us is admitted with no prompt (live connect-time lookup, no
+  conversation row minted; block still overrides). See decision
+  #10 and "Group co-members" above.
 - **M3 — Group chat:** local group sessions over the same transport.
 - **M4 — Internet relay (optional):** use the retained Supabase project as a
   store-and-forward relay for distant users; BLE stays the nearby path.
