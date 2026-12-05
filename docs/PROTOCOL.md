@@ -177,6 +177,40 @@ When `gid` is set on the file packets, the file is stored in that
 group conversation instead of the 1:1 chat with the sender (group
 files fan out: the sender runs one transfer per member).
 
+## Peer admission & blocking (v0.15)
+
+The wire protocol does **not** change in v0.15 — no new packet
+types, no new fields. Admission is enforced locally at the HELLO
+handshake:
+
+- A peer is **known** when a 1:1 conversation with them exists.
+  Known peers complete the handshake exactly as before.
+- A **stranger's** link is held the moment their HELLO is read
+  (peripheral: our HELLO answer and the key exchange wait;
+  central: their answering HELLO is not acted on). All further
+  packets from a held link are dropped before routing — nothing
+  is stored or shown, for 1:1 and group packets alike.
+- **Accept** creates the conversation, derives the key from the
+  held HELLO and completes the handshake (including the usual
+  link-up / outbox flush). **Reject** disconnects; the requester
+  sees only a connection that never came up — no reason is ever
+  sent. A 10-minute local cooldown stops reconnect retries from
+  re-prompting. **Block** disconnects and persists the block
+  (schema v7, `blocked_peers`): connection attempts, BLE packets
+  and fast-path file offers from that user id are dropped
+  silently; existing chat history is kept and stays readable.
+  Blocked/rejected peers are also recognised from their
+  advertised short id (first 8 hex chars of the user id) and are
+  not dialled. **Unblock** restores normal behaviour.
+- Sending to a peer whose request is still held counts as
+  accepting them.
+- Mixed versions: a pre-v0.15 peer has no gate. To them a held
+  link is a slow handshake and a reject is a failed connection —
+  nothing on the wire changed, so no crash or wedge. A v0.15
+  phone gates a pre-v0.15 peer on its own side as above, and
+  once accepted (or known) the conversation runs on protocol v2
+  (or v1, per the downgrade rules below) exactly as before.
+
 ## Encryption (protocol v2 — app milestone M2)
 
 **Identity keys.** Every install generates one long-term X25519 key
@@ -364,3 +398,35 @@ authentication yet).
     notification is visible in the shade; switching the mode off
     removes it. Force-stop the app → reopen → the service is
     running again (self-heal) when the mode was left on.
+25. Stranger prompt (v0.15): on two phones with NO existing 1:1
+    conversation between them, bring them in range — the
+    receiving phone shows an Accept / Reject / Block prompt
+    naming the requester, and the requester shows a connection
+    that does not complete. Before any decision, have the
+    requester try to send a message and a group invite: none of
+    it may appear (or be stored) on the receiving phone. With
+    Background mode on and the app closed, the request instead
+    arrives as a "Connection request" notification.
+26. Accept (v0.15): tap Accept — the link completes, the
+    requester's queued message is delivered, a conversation now
+    exists, and later reconnections happen with no prompt.
+27. Reject (v0.15): reject a fresh request — the requester's
+    connection simply fails (no reason shown anywhere), their
+    retries do not re-prompt within ~10 minutes, and after the
+    cooldown a new attempt prompts again.
+28. Block (v0.15): block from the prompt, and separately from a
+    chat (⋮ menu or tapping the chat header), the chat-list
+    long-press menu and a group member's row — each time: the
+    link drops, the peer's messages / group packets / fast-file
+    offers stop landing, their name appears under Profile →
+    Blocked peers, and the earlier chat history with them is
+    still fully readable.
+29. Unblock (v0.15): unblock from Profile → Blocked peers (or a
+    blocked chat's banner / ⋮ menu) — the peer connects again
+    normally: straight through if a conversation exists, a fresh
+    prompt if it never did.
+30. Mixed version (v0.15): run one phone on v0.14 and one on
+    v0.15 — the v0.15 phone prompts / accepts / rejects / blocks
+    as in items 25–28; the v0.14 phone sees only a slow or failed
+    connection for held / rejected links (no crash, no wedge),
+    and after acceptance the two chat normally.

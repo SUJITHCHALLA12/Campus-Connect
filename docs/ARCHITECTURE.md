@@ -1,4 +1,4 @@
-# Campus Connect — Architecture (v0.14)
+# Campus Connect — Architecture (v0.15)
 
 ## Decision log
 
@@ -13,6 +13,7 @@
 | 7 | **M2 encryption: static X25519 identity keys + per-conversation AES-GCM (v0.11)** | One long-term identity key pair per install (private key in the platform keystore); HELLO carries the public key; the pairwise conversation key is HKDF-SHA256 over the ECDH secret. Static keys keep the exchange to zero extra round-trips and let the fast file paths encrypt to offline peers; the cost — no forward secrecy, no key authentication — is recorded in the M2 section, not hidden. |
 | 8 | **Chat interaction layer rides the existing packets + one new `read` packet (v0.12)** | WhatsApp-style interactions (reactions, edits, deletes, replies, forwards) already had packets; v0.12 adds only the read receipt to the wire. Everything else — star, pin, archive, mute, mark-unread, multi-select, search, unread divider — is local state (DB schema v6), so it works with any peer build and never touches the protocol. Deletes became tombstones so both sides render the deletion in place. Group read receipts go to the author only and the first one flips the tick (no per-member read state in v1). |
 | 9 | **Background operation: native foreground service + one shared cached engine (v0.13)** | A hand-written `connectedDevice` foreground service holds the process at foreground priority so the existing single Flutter engine keeps its BLE stack alive — no second engine, no second GATT stack, no new plugin (the WifiDirectHelper precedent). After a reboot or process kill the service revives the same engine headlessly (`backgroundMain` entrypoint, FlutterEngineCache) and the UI later attaches to it. The alternative — a background-isolate plugin running its own BLE stack — was rejected: two engines cannot share one radio coherently. |
+| 10 | **Peer admission at the HELLO handshake + persistent blocklist (v0.15)** | A stranger's link is frozen mid-handshake — before the key exchange completes and before any packet is handled — until the user accepts, rejects or blocks; known peers (an existing conversation) are untouched, and no new packet type was added, so pre-v0.15 peers can't be wedged by the flow (they just see a connection that completes only on acceptance, or never completes). Blocking is a transport-level drop keyed by user id (plus the repository boundary for the out-of-band fast file paths), persisted in a new `blocked_peers` table (schema v7); history is never deleted. The policy itself lives in a pure-Dart `PeerGate` so the whole decision table is unit-tested without a radio. |
 
 ## Component map
 
@@ -43,15 +44,18 @@ lib/
   ble/
     ble_protocol.dart  UUIDs, adv name format, BlePacket, FrameCodec
     ble_transport.dart BleChatService: peripheral + central roles, links, routing
+    peer_gate.dart     admission + blocking policy (v0.15): known /
+                       needs-approval / blocked / reject-cooldown
     crypto.dart        M2: X25519 identity keys (keystore), HKDF
                        conversation keys, AES-GCM payload + file cipher
   transfer/
     fast_file_transfer.dart FastFileTransferService: Nearby → Wi-Fi
                        Direct → BLE file transfer (v0.10)
   data/
-    models.dart        ChatMessage, Conversation, Group
-    database.dart      sqflite schema (v3: groups table)
+    models.dart        ChatMessage, Conversation, Group, BlockedPeer
+    database.dart      sqflite schema (v7: groups, blocked_peers)
     chat_repository.dart persistence + unread + delivery states + groups
+                          + peer requests / blocklist (v0.15)
   ui/
     welcome_screen.dart   display-name entry (first run)
     home_screen.dart      bottom nav: Home / Chats / Groups / Profile,
@@ -64,6 +68,7 @@ lib/
     group_info_screen.dart group photo, owner, members, permissions
     create_group_screen.dart group name + member picker
     nearby_sheet.dart     bottom sheet: nearby phones to pair with
+    blocked_peers_screen.dart  blocked list + unblock (v0.15)
     widgets/              aurora_background, message_bubble,
                           glass_input_bar, radar_pulse
 ```
@@ -448,6 +453,65 @@ service (with a shortcut to the exemption dialog) and OEM
 autostart managers (MIUI etc., with a shortcut to their
 settings) that can block the after-reboot restart.
 
+## Peer admission & blocking (v0.15)
+
+Until v0.14, any phone running the app that came in range could
+link and immediately send messages — pairing was implicit. v0.15
+puts a decision at the one moment both sides already share: the
+HELLO handshake. The wire protocol is unchanged — no new packet
+types, no new fields.
+
+**The gate.** `PeerGate` (lib/ble/peer_gate.dart) holds three
+sets — known user ids, blocked user ids, and a reject-cooldown
+map — and answers one question per peer: *known* (a conversation
+row exists), *blocked*, *rejected* (inside the 10-minute
+cooldown), or *needsApproval*. The repository seeds known/blocked
+from the database at startup and keeps them in step; the gate is
+pure Dart and fully unit-tested (test/peer_gate_test.dart).
+
+**Where it bites.** Both roles learn the peer's user id from
+HELLO — the peripheral from the first RX write, the central from
+the answering HELLO on TX. For a stranger, the transport freezes
+the link right there (`PeerLink.heldByGate`): on the peripheral
+side our HELLO answer is not sent and the key exchange does not
+run; on the central side the peer's HELLO is not acted on (no key,
+no link-up event). Every later packet from a held link is dropped
+before routing, so nothing is stored, shown or acked before
+acceptance — including group packets, which therefore can't
+create a group from a stranger either. The repository surfaces
+the request as an in-app prompt (Accept / Reject / Block) plus,
+when background mode is on and the app isn't in the foreground, a
+system notification.
+
+**Decisions.** *Accept* creates the conversation row (that row
+is what "known" means from then on), runs the key exchange from
+the held HELLO, completes the handshake, and fires the usual
+link-up event so the outbox flushes. *Reject* tears the link
+down — the requester sees only a connection that never came up,
+never a reason — and the cooldown keeps their auto-reconnect
+from re-prompting for 10 minutes (the transport also stops
+dialling them: the gate recognises a blocked/rejected peer from
+its advertised short id, which is derived from the user id).
+*Block* persists a row in `blocked_peers` (schema v7), drops any
+live link, and drops everything from that user id from then on:
+BLE packets at the transport, fast-path files at the repository
+boundary (`saveIncomingFastFile`), 1:1 and group traffic alike.
+Chat history is never touched — it stays readable under the
+block. Sending to a peer whose request is still held counts as
+accepting them (writing first is its own decision), so the
+nearby-list flow can't deadlock against the prompt.
+
+**Unblock** (Profile → Blocked peers, or any Block surface)
+deletes the row; the peer returns to whatever they were —
+straight through if a conversation exists, a stranger who will
+be asked about if not.
+
+**Mixed versions.** A pre-v0.15 peer has no gate: to them, a held
+link looks like a slow handshake and a rejected one like a
+connection that failed — no crash, no wedge, no protocol error,
+because nothing on the wire changed. A v0.15 phone talking to a
+pre-v0.15 phone gates on its own side exactly as above.
+
 ## Data flow (sending "hi")
 
 1. `ChatScreen` builds `BlePacket.msg` → `ChatRepository.saveOutgoing` (status: sent).
@@ -491,6 +555,13 @@ settings) that can block the after-reboot restart.
   most recent 500 messages instead of the oldest 500; the Wi-Fi
   Direct receiver caps incoming files (128 MiB) and deletes
   partial transfers. No wire-protocol, crypto or schema change.
+- **Peer admission & blocking (DONE, v0.15):** a stranger's link
+  is held at the HELLO handshake for an Accept / Reject / Block
+  decision (in-app prompt + background notification); known
+  peers are untouched and the wire protocol is unchanged.
+  Blocking persists (schema v7 `blocked_peers`) and drops the
+  peer's packets everywhere, history kept. See "Peer admission
+  & blocking" above.
 - **M3 — Group chat:** local group sessions over the same transport.
 - **M4 — Internet relay (optional):** use the retained Supabase project as a
   store-and-forward relay for distant users; BLE stays the nearby path.
