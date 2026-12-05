@@ -29,6 +29,22 @@
     <!-- Voice messages: in-app mic recording -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
+    <!-- Background operation (v0.13): a connectedDevice foreground
+         service keeps BLE alive with the screen off. FOREGROUND_SERVICE
+         is the base permission (API 28+); the _CONNECTED_DEVICE
+         permission is required on API 34+ to start a service of that
+         type. POST_NOTIFICATIONS (API 33+, runtime) covers both the
+         persistent service notification and message alerts.
+         RECEIVE_BOOT_COMPLETED lets BootReceiver restart the service
+         after a reboot when the user had background mode on;
+         REQUEST_IGNORE_BATTERY_OPTIMIZATIONS is what allows the app
+         to even ASK for a battery exemption (the user decides). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="true" />
 
     <application
@@ -53,6 +69,24 @@
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
         </activity>
+        <!-- Background operation (v0.13): see BackgroundService /
+             BootReceiver. The service is not exported and does no
+             work itself — it holds the process at foreground
+             priority so the Flutter engine's BLE stack keeps
+             running. The boot receiver must be exported to
+             receive the system BOOT_COMPLETED broadcast. -->
+        <service
+            android:name=".BackgroundService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
+        <receiver
+            android:name=".BootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+            </intent-filter>
+        </receiver>
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />
