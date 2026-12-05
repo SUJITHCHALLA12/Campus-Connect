@@ -490,13 +490,16 @@ class BleChatService extends ChangeNotifier {
       return;
     }
     final pkey = e.peripheral.uuid.toString();
-    PeerLink? link;
+    PeerLink? found;
     for (final l in _links.values) {
       if (l.iAmCentral && l.peripheral?.uuid.toString() == pkey) {
-        link = l;
+        found = l;
         break;
       }
     }
+    // Final alias: the closures below capture the link, and Dart only
+    // promotes final locals after a null check.
+    final link = found;
     if (link == null) return;
     final frame = link.reassembler.add(e.value);
     if (frame != null) {
