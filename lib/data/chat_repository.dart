@@ -7,6 +7,7 @@ import 'package:uuid/uuid.dart';
 
 import '../ble/ble_protocol.dart';
 import '../ble/ble_transport.dart';
+import '../ble/peer_gate.dart';
 import '../core/identity.dart';
 import 'group_permissions.dart';
 import 'models.dart';
@@ -57,6 +58,29 @@ class ChatRepository extends ChangeNotifier {
       StreamController<IncomingNotice>.broadcast();
   Stream<IncomingNotice> get incomingNotices => _notices.stream;
 
+  /// Blocked peers (v0.15), loaded from the `blocked_peers`
+  /// table at startup and kept in step with it by
+  /// [blockPeer] / [unblockPeer].
+  List<BlockedPeer> _blockedPeers = [];
+  List<BlockedPeer> get blockedPeers => _blockedPeers;
+
+  bool isBlocked(String userId) =>
+      _blockedPeers.any((b) => b.userId == userId);
+
+  /// Connection requests currently held for the user's decision
+  /// (v0.15). In-memory only: if the app restarts, the link is
+  /// gone anyway and the peer's next attempt asks again.
+  final List<PendingPeerRequest> _pendingRequests = [];
+  List<PendingPeerRequest> get pendingPeerRequests =>
+      List.unmodifiable(_pendingRequests);
+
+  /// New held requests, announced so background mode can post a
+  /// system notification while the app is not in the foreground.
+  final StreamController<PendingPeerRequest> _requestNotices =
+      StreamController<PendingPeerRequest>.broadcast();
+  Stream<PendingPeerRequest> get peerRequestNotices =>
+      _requestNotices.stream;
+
   /// Peers/groups with an outbox flush currently running, so a
   /// reconnect storm can't flush the same queue twice at once.
   final Set<String> _flushing = {};
@@ -95,13 +119,37 @@ class ChatRepository extends ChangeNotifier {
     _db = db;
     await _reloadConversations();
     await _reloadGroups();
+    await _reloadBlockedPeers();
+  }
+
+  Future<void> _reloadBlockedPeers() async {
+    final rows = await _db.query('blocked_peers', orderBy: 'blocked_at DESC');
+    _blockedPeers = rows.map(BlockedPeer.fromMap).toList();
   }
 
   void bind(BleChatService ble, IdentityStore identity) {
     _identity = identity;
     _ble = ble;
+    // Peer gate (v0.15): seed who is known (everyone we have a
+    // conversation with) and who is blocked, and take the
+    // held-request callback. bind runs after init in both the UI
+    // and headless engines, so the sets are complete before BLE
+    // starts.
+    ble.gate.seed(
+      knownUserIds: _conversations.map((c) => c.peerUserId),
+      blockedUserIds: _blockedPeers.map((b) => b.userId),
+    );
+    ble.onPendingPeerRequest = _onPendingPeerRequest;
+    ble.onPendingPeerResolved = (userId) {
+      final before = _pendingRequests.length;
+      _pendingRequests.removeWhere((r) => r.userId == userId);
+      if (_pendingRequests.length != before) notifyListeners();
+    };
     _bleSub?.cancel();
     _bleSub = ble.incoming.listen((packet) async {
+      // Defense in depth: the transport already drops a blocked
+      // peer's packets; never let one reach storage by any path.
+      if (isBlocked(packet.from)) return;
       switch (packet.type) {
         case 'msg':
           await saveIncoming(packet);
@@ -140,6 +188,121 @@ class ChatRepository extends ChangeNotifier {
     _linkUpSub = ble.linkUpEvents.listen((userId) {
       unawaited(flushOutboxFor(userId));
     });
+  }
+
+  // ─── Peer requests + blocking (v0.15) ─────────────────────
+
+  /// Transport callback: a stranger's link was just held. The
+  /// request is listed for the in-app prompt (home screen) and
+  /// announced for the background notification.
+  void _onPendingPeerRequest(PendingPeerRequest request) {
+    if (_pendingRequests.any((r) => r.userId == request.userId)) {
+      return;
+    }
+    _pendingRequests.add(request);
+    if (!_requestNotices.isClosed) _requestNotices.add(request);
+    notifyListeners();
+  }
+
+  PendingPeerRequest? pendingRequestFor(String userId) {
+    for (final r in _pendingRequests) {
+      if (r.userId == userId) return r;
+    }
+    return null;
+  }
+
+  /// Accept a held request: create the conversation (accepting
+  /// starts the chat, and the row is what makes the peer "known"
+  /// on every future link), then release the held link so the
+  /// handshake completes.
+  Future<void> acceptPeerRequest(String userId) async {
+    final request = pendingRequestFor(userId);
+    _pendingRequests.removeWhere((r) => r.userId == userId);
+    await _ensureConversationRow(
+      userId,
+      request?.displayName ?? 'Campus user',
+    );
+    await _ble?.acceptPeer(userId);
+    notifyListeners();
+  }
+
+  /// Reject a held request: the link is torn down and the
+  /// requester sees only a connection that never came up.
+  void rejectPeerRequest(String userId) {
+    _pendingRequests.removeWhere((r) => r.userId == userId);
+    _ble?.rejectPeer(userId);
+    notifyListeners();
+  }
+
+  /// Blocks a peer — from the request prompt, a chat, or group
+  /// info. Persisted (schema v7), mirrored into the gate, any
+  /// held request resolved, and any live link dropped. Their
+  /// chat history is NOT touched: it stays readable.
+  Future<void> blockPeer(String userId, {String? peerName}) async {
+    _pendingRequests.removeWhere((r) => r.userId == userId);
+    var name = peerName;
+    if (name == null) {
+      for (final c in _conversations) {
+        if (c.peerUserId == userId) {
+          name = c.peerName;
+          break;
+        }
+      }
+    }
+    if (name == null) {
+      for (final g in _groups) {
+        final memberName = g.members[userId];
+        if (memberName != null) {
+          name = memberName;
+          break;
+        }
+      }
+    }
+    final blocked = BlockedPeer(
+      userId: userId,
+      peerName: name ?? 'Campus user',
+      blockedAt: DateTime.now().millisecondsSinceEpoch,
+    );
+    await _db.insert(
+      'blocked_peers',
+      blocked.toMap(),
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+    await _reloadBlockedPeers();
+    _ble?.gate.recordBlock(userId);
+    await _ble?.dropPeerLink(userId);
+    notifyListeners();
+  }
+
+  /// Lifts a block. The peer goes back to normal: straight
+  /// through on the next link when a conversation exists, asked
+  /// about (like any stranger) when it doesn't.
+  Future<void> unblockPeer(String userId) async {
+    await _db.delete(
+      'blocked_peers',
+      where: 'user_id = ?',
+      whereArgs: [userId],
+    );
+    await _reloadBlockedPeers();
+    _ble?.gate.recordUnblock(userId);
+    notifyListeners();
+  }
+
+  /// Inserts an empty conversation row when none exists (accept
+  /// starts the chat). An existing row is left exactly as is.
+  Future<void> _ensureConversationRow(String peerUserId, String peerName) async {
+    await _db.insert(
+      'conversations',
+      {
+        'peer_user_id': peerUserId,
+        'peer_name': peerName,
+        'last_message': null,
+        'last_ts': DateTime.now().millisecondsSinceEpoch,
+        'unread': 0,
+      },
+      conflictAlgorithm: ConflictAlgorithm.ignore,
+    );
+    await _reloadConversations();
   }
 
   /// Announces a stored incoming message for background
@@ -1016,6 +1179,11 @@ class ChatRepository extends ChangeNotifier {
       ''',
       [peerName, lastMessage, ts, unreadDelta, peerUserId],
     );
+    // A conversation existing is what makes a peer "known" to
+    // the admission gate (v0.15) — keep the gate in step when a
+    // first conversation appears mid-session (e.g. the user
+    // wrote to a nearby peer before any prompt was answered).
+    _ble?.gate.markKnown(peerUserId);
     await _reloadConversations();
   }
 
@@ -1218,6 +1386,10 @@ class ChatRepository extends ChangeNotifier {
     String? groupId,
     MessageKind kind = MessageKind.file,
   }) async {
+    // Blocked peers (v0.15): the fast paths bypass the BLE
+    // transport, so the drop happens here, at the repository
+    // boundary — a blocked peer's file is never stored.
+    if (isBlocked(from)) return;
     // Voice notes travel as file transfers with an audio mime type —
     // they get the voice kind so the UI shows a player bubble.
     final resolvedKind =
@@ -1333,6 +1505,7 @@ class ChatRepository extends ChangeNotifier {
     _bleSub?.cancel();
     _linkUpSub?.cancel();
     unawaited(_notices.close());
+    unawaited(_requestNotices.close());
     super.dispose();
   }
 }

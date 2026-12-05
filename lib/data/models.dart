@@ -285,6 +285,35 @@ class Group {
   List<String> get memberNames => members.values.toList();
 }
 
+/// A peer the user blocked (v0.15). Their connection attempts and
+/// packets are dropped silently at the transport; their existing
+/// chat history is untouched and stays readable. Stored in the
+/// `blocked_peers` table (schema v7) and listed under Profile →
+/// Blocked peers, where the block can be lifted.
+class BlockedPeer {
+  final String userId;
+  final String peerName;
+  final int blockedAt; // epoch millis
+
+  const BlockedPeer({
+    required this.userId,
+    required this.peerName,
+    required this.blockedAt,
+  });
+
+  Map<String, Object?> toMap() => {
+        'user_id': userId,
+        'peer_name': peerName,
+        'blocked_at': blockedAt,
+      };
+
+  factory BlockedPeer.fromMap(Map<String, Object?> m) => BlockedPeer(
+        userId: m['user_id'] as String,
+        peerName: m['peer_name'] as String,
+        blockedAt: (m['blocked_at'] as num?)?.toInt() ?? 0,
+      );
+}
+
 class Conversation {
   final String peerUserId;
   final String peerName;

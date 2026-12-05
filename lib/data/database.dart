@@ -8,7 +8,7 @@ class AppDatabase {
     final dir = await getDatabasesPath();
     return openDatabase(
       p.join(dir, 'campus_connect.db'),
-      version: 6,
+      version: 7,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE conversations(
@@ -70,6 +70,13 @@ class AppDatabase {
             muted INTEGER NOT NULL DEFAULT 0,
             chat_pinned INTEGER NOT NULL DEFAULT 0,
             marked_unread INTEGER NOT NULL DEFAULT 0
+          )
+        ''');
+        await db.execute('''
+          CREATE TABLE blocked_peers(
+            user_id TEXT PRIMARY KEY,
+            peer_name TEXT NOT NULL,
+            blocked_at INTEGER NOT NULL DEFAULT 0
           )
         ''');
       },
@@ -151,6 +158,18 @@ class AppDatabase {
             await db.execute(
                 'ALTER TABLE $table ADD COLUMN marked_unread INTEGER NOT NULL DEFAULT 0');
           }
+        }
+        if (oldVersion < 7) {
+          // v7: peer blocking (v0.15) — one row per blocked peer.
+          // Purely additive: a brand-new table, no existing row is
+          // touched, so every chat and group survives untouched.
+          await db.execute('''
+            CREATE TABLE blocked_peers(
+              user_id TEXT PRIMARY KEY,
+              peer_name TEXT NOT NULL,
+              blocked_at INTEGER NOT NULL DEFAULT 0
+            )
+          ''');
         }
       },
     );

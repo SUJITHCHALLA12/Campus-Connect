@@ -5,6 +5,7 @@ import 'package:flutter/widgets.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../ble/peer_gate.dart';
 import '../data/chat_repository.dart';
 
 /// Whether a stored incoming message should become a system
@@ -78,6 +79,7 @@ class BackgroundModeService extends ChangeNotifier
   bool _appInForeground = true;
 
   StreamSubscription<IncomingNotice>? _noticeSub;
+  StreamSubscription<PendingPeerRequest>? _requestSub;
 
   bool get enabled => _enabled;
   BackgroundModeState get state => _state;
@@ -160,12 +162,37 @@ class BackgroundModeService extends ChangeNotifier
         'body': notice.preview,
       }));
     });
+    // Connection requests (v0.15): a stranger's link can be
+    // held while the app is backgrounded — the user still hears
+    // about it, and decides when they open the app (the request
+    // waits in the pending list; the in-app prompt shows it).
+    _requestSub?.cancel();
+    _requestSub = repository.peerRequestNotices.listen((request) {
+      if (!backgroundNoticeShouldShow(
+        enabled: _enabled,
+        appInForeground: _appInForeground,
+        muted: false,
+      )) {
+        return;
+      }
+      unawaited(_invoke('showMessageNotification', {
+        'id': _requestNotificationIdFor(request.userId),
+        'title': 'Connection request',
+        'body': '${request.displayName} wants to connect on '
+            'Campus Connect. Open the app to accept or reject.',
+      }));
+    });
   }
 
   /// Stable per-conversation notification id, in a range that
   /// can never collide with the service's own notification.
   static int _notificationIdFor(String conversationId) =>
       100000 + (conversationId.hashCode.abs() % 900000);
+
+  /// Connection-request notifications live in their own id
+  /// range so one never replaces a message notification.
+  static int _requestNotificationIdFor(String userId) =>
+      2000000 + (userId.hashCode.abs() % 900000);
 
   /// The Profile toggle. Turning on asks for the notification
   /// permission first; if Android refuses, the mode stays off
@@ -255,6 +282,7 @@ class BackgroundModeService extends ChangeNotifier
   @override
   void dispose() {
     _noticeSub?.cancel();
+    _requestSub?.cancel();
     if (_loaded) WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }

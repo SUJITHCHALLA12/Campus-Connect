@@ -11,6 +11,7 @@ import '../core/identity.dart';
 import 'ble_protocol.dart';
 import 'crypto.dart';
 import 'file_transfer.dart';
+import 'peer_gate.dart';
 
 /// A nearby phone heard advertising the Campus Connect service.
 class NearbyPeer {
@@ -56,6 +57,19 @@ class PeerLink {
 
   bool get encrypted => conversationKey != null;
 
+  /// Peer admission (v0.15): true while this link belongs to a
+  /// stranger whose connection request the user hasn't answered.
+  /// A held link is frozen mid-handshake — on the peripheral side
+  /// our HELLO answer hasn't been sent, on the central side the
+  /// peer's HELLO hasn't been acted on — and every chat packet
+  /// from it is dropped, so nothing is stored or shown before
+  /// acceptance. See [PeerGate].
+  bool heldByGate = false;
+
+  /// The stranger's HELLO packet, kept while [heldByGate]: the
+  /// M2 key exchange runs from it when the user accepts.
+  BlePacket? heldHello;
+
   /// Serialises incoming-payload handling on this link: the peer's
   /// HELLO (which derives [conversationKey]) is always fully
   /// processed before any encrypted payload that follows it.
@@ -86,6 +100,25 @@ class BleChatService extends ChangeNotifier {
   /// M2 identity keys (X25519). Loaded/created in [start]; the
   /// private key never leaves the platform keystore (see crypto.dart).
   final IdentityCrypto crypto = IdentityCrypto();
+
+  /// Peer admission + blocking policy (v0.15). The repository
+  /// seeds the known/blocked sets from the database and owns the
+  /// pending-request list; this service owns the link mechanics
+  /// (hold / release / teardown) the decisions need.
+  final PeerGate gate = PeerGate();
+
+  /// Called once per NEW held connection request, so the
+  /// repository can prompt the user. Set by the repository in
+  /// `bind`; may be null before that (nothing can be held before
+  /// the repository exists to answer for it — BLE only starts
+  /// after bind in both engines).
+  void Function(PendingPeerRequest request)? onPendingPeerRequest;
+
+  /// Called when a held request stops being pending through a
+  /// path the repository didn't initiate — a send to that peer
+  /// implies acceptance (see [sendTo]) — so the repository can
+  /// drop its copy of the request and dismiss the prompt state.
+  void Function(String userId)? onPendingPeerResolved;
 
   final CentralManager _central = CentralManager();
   final PeripheralManager _peripheral = PeripheralManager();
@@ -311,6 +344,9 @@ class BleChatService extends ChangeNotifier {
       if (peer.linkUp) continue;
       if (peer.lastSeen.isBefore(cutoff)) continue;
       if (identity.shortId.compareTo(peer.shortId) <= 0) continue;
+      // Blocked / recently rejected peers are never dialled —
+      // the gate recognises them from the advertised short id.
+      if (gate.dialSuppressed(peer.shortId)) continue;
       unawaited(_connectAsCentral(peer));
     }
   }
@@ -357,6 +393,92 @@ class BleChatService extends ChangeNotifier {
     if (key == null) return;
     link.conversationKey = key;
     unawaited(crypto.storePeerPublicKey(hello.from, peerPub));
+  }
+
+  // ------------------------------------------------- peer gate (v0.15)
+
+  /// Freezes [link] mid-handshake for a stranger and reports the
+  /// request. Nothing from the peer is handled, answered or stored
+  /// until [acceptPeer] / [rejectPeer] / a block resolves it.
+  void _holdLink(PeerLink link, BlePacket hello) {
+    link.heldByGate = true;
+    link.heldHello = hello;
+    final request = gate.holdFor(
+      hello.from,
+      hello.name.isEmpty ? link.displayName : hello.name,
+    );
+    onPendingPeerRequest?.call(request);
+    notifyListeners();
+  }
+
+  /// The user accepted a held request (or a send to that peer
+  /// implied acceptance — see [sendTo]): run the M2 key exchange
+  /// from the held HELLO, complete the handshake (the peripheral
+  /// side answers HELLO now; the central side sent ours at
+  /// connect time), and announce the link-up so the repository
+  /// flushes anything queued for this peer.
+  Future<void> acceptPeer(String userId) async {
+    final wasPending = gate.isPending(userId);
+    gate.recordAccept(userId);
+    if (wasPending) onPendingPeerResolved?.call(userId);
+    final link = linkForUser(userId);
+    if (link == null || !link.heldByGate) return;
+    link.heldByGate = false;
+    final hello = link.heldHello;
+    link.heldHello = null;
+    if (hello != null) await _deriveLinkKey(link, hello);
+    if (!link.iAmCentral) {
+      // Answer the handshake so the requester's side completes
+      // too (their outbox flush keys off receiving our HELLO).
+      await _writeToLink(link, _helloPacket());
+    }
+    if (!_linkUp.isClosed) _linkUp.add(userId);
+    notifyListeners();
+  }
+
+  /// The user rejected a held request: tear the link down. The
+  /// requester sees only a connection that never comes up — no
+  /// reason is ever sent. The gate keeps their retries silent
+  /// for the reject cooldown.
+  void rejectPeer(String userId) {
+    gate.recordReject(userId);
+    final link = linkForUser(userId);
+    if (link != null) unawaited(_teardownLink(link));
+  }
+
+  /// Drops a peer's live link after the user blocked them (the
+  /// repository records the block in the gate + database first).
+  /// Future packets find no link, and their HELLO is refused by
+  /// the gate — silently, like everything from a blocked peer.
+  Future<void> dropPeerLink(String userId) async {
+    final link = linkForUser(userId);
+    if (link != null) await _teardownLink(link);
+  }
+
+  /// Removes a link and, for the central role, disconnects.
+  /// A peripheral cannot force-disconnect a central; dropping our
+  /// link state is enough there — the peer's packets find no
+  /// link, and its HELLO is refused by the gate.
+  Future<void> _teardownLink(PeerLink link) async {
+    _links.remove(link.shortId);
+    for (final peer in _peers.values) {
+      if (peer.shortId == link.shortId) peer.linkUp = false;
+    }
+    if (link.iAmCentral) {
+      final peripheral = link.peripheral;
+      if (peripheral != null) {
+        try {
+          await _central.disconnect(peripheral);
+        } catch (_) {}
+      }
+    } else {
+      final central = link.central;
+      if (central != null) {
+        _incomingReassemblers.remove(central.uuid.toString());
+      }
+      unawaited(_startAdvertising());
+    }
+    notifyListeners();
   }
 
   /// Decrypts (for a v2 encrypted frame) and routes one reassembled
@@ -406,7 +528,9 @@ class BleChatService extends ChangeNotifier {
     }
 
     // Deterministic tie-break: the larger short id connects as central.
-    if (identity.shortId.compareTo(parsed.shortId) > 0) {
+    // Blocked / recently rejected peers are not dialled at all.
+    if (identity.shortId.compareTo(parsed.shortId) > 0 &&
+        !gate.dialSuppressed(parsed.shortId)) {
       unawaited(_connectAsCentral(_peers[key]!));
     }
     notifyListeners();
@@ -588,6 +712,15 @@ class BleChatService extends ChangeNotifier {
           packet.shortId!.isEmpty) {
         return;
       }
+      // Peer admission (v0.15): a blocked peer — or one inside
+      // the reject cooldown — gets nothing: no link, no HELLO
+      // answer, no trace. They see only a connection that never
+      // comes up.
+      final admission = gate.admissionFor(packet.from);
+      if (admission == PeerAdmission.blocked ||
+          admission == PeerAdmission.rejected) {
+        return;
+      }
       var chunk = 64;
       try {
         final maxNotify =
@@ -604,6 +737,13 @@ class BleChatService extends ChangeNotifier {
       );
       _links[link.shortId] = link;
       _userIdToShortId[packet.from] = link.shortId;
+      if (admission == PeerAdmission.needsApproval) {
+        // Stranger: freeze the link mid-handshake and ask the
+        // user. The key exchange and our HELLO answer wait for
+        // acceptance (see acceptPeer).
+        _holdLink(link, packet);
+        return;
+      }
       // M2: derive the conversation key BEFORE answering, so anything
       // the peer sends after our HELLO can already be sealed.
       await _deriveLinkKey(link, packet);
@@ -611,6 +751,9 @@ class BleChatService extends ChangeNotifier {
       await _writeToLink(link, _helloPacket());
       notifyListeners();
     }
+    // A held link's packets are dropped until the user decides:
+    // nothing is stored, shown or acked before acceptance.
+    if (link.heldByGate) return;
     await _handlePacket(link, payload, wasEncrypted: frame.encrypted);
   }
 
@@ -673,8 +816,34 @@ class BleChatService extends ChangeNotifier {
       link.displayName = packet.name;
     }
 
+    // Peer gate (v0.15): a blocked peer's packets are dropped
+    // wherever they surface, and any live link is torn down. A
+    // held link (connection request still unanswered) handles
+    // nothing at all — no storage, no acks, no UI.
+    if (gate.isBlocked(packet.from)) {
+      unawaited(_teardownLink(link));
+      return;
+    }
+    if (link.heldByGate) return;
+
     switch (packet.type) {
       case 'hello':
+        // Peer admission (v0.15), central side: this HELLO is
+        // where the peer's identity becomes known (the link was
+        // dialled from an advertisement, which carries only the
+        // short id). A stranger's link is held here — the key
+        // exchange and the link-up event wait for the user.
+        final admission = gate.admissionFor(packet.from);
+        if (admission == PeerAdmission.needsApproval) {
+          _holdLink(link, packet);
+          break;
+        }
+        if (admission != PeerAdmission.known) {
+          // Inside the reject cooldown (blocked is handled
+          // above): end the link without a word.
+          unawaited(_teardownLink(link));
+          break;
+        }
         // M2 key exchange: when this HELLO carried the peer's X25519
         // public key, derive the conversation key — everything after
         // this point on the link is AES-GCM sealed.
@@ -826,6 +995,14 @@ class BleChatService extends ChangeNotifier {
   /// Sends [packet] to the phone owned by [userId].
   /// Returns false when there is no live link to that user.
   Future<bool> sendTo(String userId, BlePacket packet) async {
+    // Sending to a peer IS accepting them: if their connection
+    // request is still held (the user found them in the nearby
+    // list and wrote first), release the hold before writing, so
+    // the key exchange completes and this packet travels sealed
+    // like any other post-handshake packet.
+    if (gate.isPending(userId)) {
+      await acceptPeer(userId);
+    }
     final link = linkForUser(userId);
     if (link == null) return false;
     try {
