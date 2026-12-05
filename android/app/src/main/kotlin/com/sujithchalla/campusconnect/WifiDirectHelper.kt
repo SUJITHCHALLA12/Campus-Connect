@@ -60,6 +60,13 @@ class WifiDirectHelper(
     companion object {
         const val CHANNEL = "com.sujithchalla.campusconnect/wifi_direct"
         const val PORT = 8988
+
+        /// Receive ceiling: the fast paths cap files at 100 MB
+        /// (see FastTransferConfig); the sealed form adds per-chunk
+        /// overhead, so 128 MiB leaves headroom. A handshake
+        /// declaring more than this is refused — without a cap a
+        /// peer could stream bytes until the cache filled the disk.
+        const val MAX_RECEIVE_BYTES = 128L * 1024 * 1024
     }
 
     private var methodChannel: MethodChannel? = null
@@ -212,7 +219,7 @@ class WifiDirectHelper(
             // Not for this phone — close without reading the file.
             if (meta.optString("targetUserId") != ownUserId) return
             val fileSize = meta.optLong("fileSize", -1)
-            if (fileSize < 0) return
+            if (fileSize < 0 || fileSize > MAX_RECEIVE_BYTES) return
             val transferId = meta.optString("transferId")
             val rawName = meta.optString("fileName", "file")
             val safeName = rawName.replace(Regex("[\\\\/:*?\"<>|]"), "_")
@@ -226,7 +233,7 @@ class WifiDirectHelper(
                 while (received < fileSize) {
                     val want = minOf(buffer.size.toLong(), fileSize - received).toInt()
                     val read = input.read(buffer, 0, want)
-                    if (read == -1) return // peer vanished mid-file
+                    if (read == -1) break // peer vanished mid-file
                     out.write(buffer, 0, read)
                     received += read
                     val now = System.currentTimeMillis()
@@ -242,6 +249,15 @@ class WifiDirectHelper(
                         )
                     }
                 }
+            }
+            if (received < fileSize) {
+                // Incomplete transfer: drop the partial file
+                // instead of leaving it in the cache forever.
+                try {
+                    outFile.delete()
+                } catch (_: Exception) {
+                }
+                return
             }
             methodChannel?.invokeMethod(
                 "onWifiDirectFile",
