@@ -139,6 +139,16 @@ class ChatRepository extends ChangeNotifier {
       knownUserIds: _conversations.map((c) => c.peerUserId),
       blockedUserIds: _blockedPeers.map((b) => b.userId),
     );
+    // Peer gate (v0.15.1): group co-members count as known too
+    // ("anyone in group is fine"). The lookup reads the live
+    // group list on every admission check — nothing is copied
+    // into the gate — so co-membership mints no conversation row,
+    // and a peer whose last shared group stops listing them is
+    // a stranger again from their next link. Blocking is checked
+    // before the lookup inside the gate, so a blocked co-member
+    // stays blocked.
+    ble.gate.sharesGroupWith =
+        (userId) => _groups.any((g) => g.members.containsKey(userId));
     ble.onPendingPeerRequest = _onPendingPeerRequest;
     ble.onPendingPeerResolved = (userId) {
       final before = _pendingRequests.length;
@@ -275,8 +285,9 @@ class ChatRepository extends ChangeNotifier {
   }
 
   /// Lifts a block. The peer goes back to normal: straight
-  /// through on the next link when a conversation exists, asked
-  /// about (like any stranger) when it doesn't.
+  /// through on the next link when a conversation (or a shared
+  /// group, v0.15.1) exists, asked about (like any stranger)
+  /// when it doesn't.
   Future<void> unblockPeer(String userId) async {
     await _db.delete(
       'blocked_peers',

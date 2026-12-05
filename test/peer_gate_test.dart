@@ -2,14 +2,16 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:campus_connect/ble/peer_gate.dart';
 
-/// Peer admission + blocking (v0.15): the gate policy that the
-/// BLE transport enforces at the HELLO handshake — strangers are
-/// held for an Accept / Reject / Block decision, known peers go
-/// straight through, blocked peers are dropped silently, and a
-/// rejected peer's retries stay silent for the cooldown. The
-/// radio mechanics (holding a link, tearing it down) are covered
-/// by the two-phone checklist in docs/PROTOCOL.md; everything
-/// decidable without a radio is pinned here.
+/// Peer admission + blocking (v0.15; group co-membership v0.15.1):
+/// the gate policy that the BLE transport enforces at the HELLO
+/// handshake — strangers are held for an Accept / Reject / Block
+/// decision, known peers (a 1:1 conversation, or anyone sharing
+/// a group with us) go straight through, blocked peers are
+/// dropped silently, and a rejected peer's retries stay silent
+/// for the cooldown. The radio mechanics (holding a link,
+/// tearing it down) are covered by the two-phone checklist in
+/// docs/PROTOCOL.md; everything decidable without a radio is
+/// pinned here.
 void main() {
   const alice = 'aaaaaaaa-1111-4000-8000-000000000001';
   const bob = 'bbbbbbbb-2222-4000-8000-000000000002';
@@ -128,6 +130,65 @@ void main() {
       gate.seed();
       expect(gate.admissionFor(alice), PeerAdmission.needsApproval);
       expect(gate.admissionFor(bob), PeerAdmission.needsApproval);
+    });
+  });
+
+  group('group co-membership (v0.15.1)', () {
+    // The repository's live lookup, faked with a mutable set:
+    // adding/removing an id mid-test is exactly what a group
+    // gaining/losing the peer looks like at connect time.
+    late Set<String> groupPeers;
+
+    setUp(() {
+      groupPeers = {};
+      gate.sharesGroupWith = (userId) => groupPeers.contains(userId);
+    });
+
+    test('a group co-member is admitted without a prompt', () {
+      groupPeers.add(alice);
+      expect(gate.admissionFor(alice), PeerAdmission.known);
+      // A true stranger still prompts.
+      expect(gate.admissionFor(bob), PeerAdmission.needsApproval);
+    });
+
+    test('co-membership mints no conversation: once the last '
+        'shared group stops listing the peer, they need approval '
+        'again', () {
+      groupPeers.add(alice);
+      expect(gate.admissionFor(alice), PeerAdmission.known);
+      groupPeers.remove(alice);
+      expect(gate.admissionFor(alice), PeerAdmission.needsApproval);
+    });
+
+    test('a blocked group co-member stays fully blocked', () {
+      groupPeers.add(alice);
+      gate.recordBlock(alice);
+      expect(gate.admissionFor(alice), PeerAdmission.blocked);
+      expect(gate.isBlocked(alice), isTrue);
+      expect(gate.dialSuppressed(PeerGate.shortIdFor(alice)), isTrue);
+    });
+
+    test('unblocking a group co-member restores straight-through',
+        () {
+      groupPeers.add(alice);
+      gate.recordBlock(alice);
+      gate.recordUnblock(alice);
+      expect(gate.admissionFor(alice), PeerAdmission.known);
+    });
+
+    test('group membership beats an active reject cooldown', () {
+      gate.recordReject(alice);
+      expect(gate.admissionFor(alice), PeerAdmission.rejected);
+      groupPeers.add(alice);
+      expect(gate.admissionFor(alice), PeerAdmission.known);
+    });
+
+    test('with no lookup supplied, a peer is judged on the sets '
+        'alone', () {
+      final bare = PeerGate(clock: () => now);
+      expect(bare.admissionFor(alice), PeerAdmission.needsApproval);
+      bare.seed(knownUserIds: [alice]);
+      expect(bare.admissionFor(alice), PeerAdmission.known);
     });
   });
 }

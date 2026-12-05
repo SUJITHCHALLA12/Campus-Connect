@@ -6,8 +6,13 @@
 ///     connection attempt from them is dropped silently, forever,
 ///     until the user unblocks them (Profile → Blocked peers).
 ///   * **known** — we already have a 1:1 conversation with this
-///     peer (or accepted them before, which creates one). Links
-///     proceed exactly as they always have.
+///     peer (or accepted them before, which creates one), OR we
+///     share at least one group with them (v0.15.1 — Sujith's
+///     call: "anyone in group is fine"). Links proceed exactly as
+///     they always have. Group co-membership is looked up live
+///     (see [sharesGroupWith]), never copied into the known set:
+///     it mints no conversation, and a peer whose last shared
+///     group stops listing them is a stranger again.
 ///   * **rejected** — the user rejected this peer's request a
 ///     moment ago. For a short cooldown their retries are dropped
 ///     silently too, so a phone that keeps re-dialling cannot spam
@@ -21,13 +26,14 @@
 /// unit-testable without a radio (test/peer_gate_test.dart). The
 /// transport owns the BLE mechanics of holding / tearing down a
 /// link; the repository owns persistence (the blocked list lives
-/// in the database, schema v7) and seeds the known/blocked sets
-/// into the gate at startup.
+/// in the database, schema v7), seeds the known/blocked sets into
+/// the gate at startup, and supplies the live group lookup.
 library;
 
 /// What the gate decided for one peer.
 enum PeerAdmission {
-  /// We have a conversation with this peer — proceed as always.
+  /// We know this peer — a 1:1 conversation, or a shared group
+  /// (v0.15.1) — proceed as always.
   known,
 
   /// Stranger — hold the link and ask the user.
@@ -72,6 +78,17 @@ class PeerGate {
   final Map<String, PendingPeerRequest> _pending = {};
   final Map<String, DateTime> _rejectedAt = {};
 
+  /// Live group co-membership lookup, supplied by the repository
+  /// (it owns the group list). Consulted on every [admissionFor]
+  /// call — deliberately NOT cached in a set — so the verdict
+  /// always reflects the groups as they are at connect time: a
+  /// peer who has joined a shared group is admitted from their
+  /// next link, and one whose last shared group stops listing
+  /// them is a stranger again. Co-membership never mints a
+  /// conversation row and never enters [_knownUserIds]; blocking
+  /// still wins over it (the blocked check runs first).
+  bool Function(String userId)? sharesGroupWith;
+
   PeerGate({
     DateTime Function()? clock,
     this.rejectCooldown = defaultRejectCooldown,
@@ -101,10 +118,14 @@ class PeerGate {
       ..addAll(blockedUserIds);
   }
 
-  /// The admission verdict for [userId] right now.
+  /// The admission verdict for [userId] right now. Order:
+  /// blocked > known (1:1 conversation or group co-member) >
+  /// rejected (cooldown) > needsApproval.
   PeerAdmission admissionFor(String userId) {
     if (_blockedUserIds.contains(userId)) return PeerAdmission.blocked;
-    if (_knownUserIds.contains(userId)) return PeerAdmission.known;
+    if (_knownUserIds.contains(userId) || _isGroupPeer(userId)) {
+      return PeerAdmission.known;
+    }
     final rejectedAt = _rejectedAt[userId];
     if (rejectedAt != null &&
         _clock().difference(rejectedAt) < rejectCooldown) {
@@ -114,6 +135,11 @@ class PeerGate {
   }
 
   bool isBlocked(String userId) => _blockedUserIds.contains(userId);
+
+  /// True when [userId] currently shares at least one group with
+  /// us, per the repository's live lookup (false when no lookup
+  /// was supplied).
+  bool _isGroupPeer(String userId) => sharesGroupWith?.call(userId) ?? false;
 
   bool isPending(String userId) => _pending.containsKey(userId);
 
@@ -153,8 +179,9 @@ class PeerGate {
 
   /// The user blocked: drop everything from this peer until
   /// unblocked. Blocking wins over known — a blocked peer who has
-  /// a conversation is still blocked (their history stays, their
-  /// packets don't land). Unblocking restores the known state.
+  /// a conversation (or shares a group) is still blocked (their
+  /// history stays, their packets don't land). Unblocking
+  /// restores the known state.
   void recordBlock(String userId) {
     _pending.remove(userId);
     _rejectedAt.remove(userId);
@@ -162,8 +189,8 @@ class PeerGate {
   }
 
   /// The user unblocked: the peer goes back to whatever they were
-  /// before — known when a conversation exists, a stranger who
-  /// will be asked about otherwise.
+  /// before — known when a conversation (or a shared group)
+  /// exists, a stranger who will be asked about otherwise.
   void recordUnblock(String userId) {
     _blockedUserIds.remove(userId);
   }
