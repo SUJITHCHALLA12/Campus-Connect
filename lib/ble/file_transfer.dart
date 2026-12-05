@@ -27,7 +27,9 @@ abstract final class FileTransferConfig {
   /// Max raw bytes per fileChunk packet. 1 KB keeps the base64 JSON
   /// packet (~1.5 KB) under the framing cap of 255 frames even at the
   /// MTU-23 minimum (8 payload bytes/frame → 255 × 8 = 2040 bytes).
-  /// Larger chunks would silently truncate on low-MTU links.
+  /// Larger chunks would exceed the cap on low-MTU links and the
+  /// codec now refuses them outright (the send fails honestly
+  /// instead of truncating — see FrameCodec.encode).
   static const int chunkBytes = 1024;
 }
 

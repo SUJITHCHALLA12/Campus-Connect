@@ -121,6 +121,13 @@ class BleChatService extends ChangeNotifier {
   late GATTCharacteristic _hostRxChar; // peripheral-side RX
   late GATTCharacteristic _hostTxChar; // peripheral-side TX
 
+  /// The hosted GATT service, kept so [stop] can remove it: the
+  /// platform refuses to add a service whose UUID is already
+  /// registered, so without the removal a stop → start cycle
+  /// (the chat list's pull-to-refresh) died inside [start] at
+  /// addService and left the whole BLE stack down.
+  GATTService? _hostService;
+
   bool _running = false;
   bool get isRunning => _running;
 
@@ -211,6 +218,7 @@ class BleChatService extends ChangeNotifier {
       includedServices: [],
       characteristics: [_hostRxChar, _hostTxChar],
     );
+    _hostService = service;
     await _peripheral.addService(service);
     _subs.add(
         _peripheral.characteristicWriteRequested.listen(_onWriteRequested));
@@ -253,6 +261,16 @@ class BleChatService extends ChangeNotifier {
     try {
       await _peripheral.stopAdvertising();
     } catch (_) {}
+    // Unregister the hosted service so a later start() can add it
+    // again (see _hostService). Best effort: a failure here must
+    // not block the rest of the teardown.
+    final service = _hostService;
+    if (service != null) {
+      try {
+        await _peripheral.removeService(service);
+      } catch (_) {}
+      _hostService = null;
+    }
     notifyListeners();
   }
 

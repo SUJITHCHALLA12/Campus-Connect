@@ -545,10 +545,23 @@ class FrameCodec {
     final random = Random.secure();
     final msgId =
         Uint8List.fromList(List.generate(8, (_) => random.nextInt(256)));
-    final total = (payload.length / chunkSize)
-        .ceil()
-        .clamp(1, BleProtocol.maxChunks)
-        .toInt();
+    final totalNeeded = (payload.length / chunkSize).ceil();
+    if (totalNeeded > BleProtocol.maxChunks) {
+      // The frame header carries the chunk count in one byte, so a
+      // payload needing more frames than that cannot be sent on
+      // this link at all. Fail loudly here: the previous behaviour
+      // clamped the count and silently dropped the tail, so the
+      // receiver reassembled a truncated payload, discarded it,
+      // and the sender never learned the packet was lost. Callers
+      // (BleChatService.sendTo) turn this into an honest send
+      // failure the user can retry.
+      throw ArgumentError(
+        'Payload of ${payload.length} bytes needs $totalNeeded frames '
+        'at $chunkSize bytes/frame, over the '
+        '${BleProtocol.maxChunks}-frame protocol cap',
+      );
+    }
+    final total = totalNeeded.clamp(1, BleProtocol.maxChunks).toInt();
     final frames = <Uint8List>[];
     for (var i = 0; i < total; i++) {
       final start = i * chunkSize;
