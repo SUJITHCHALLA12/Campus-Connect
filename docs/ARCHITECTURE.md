@@ -616,3 +616,22 @@ first commit's build). After batched pushes, verify the
 release APK's version (e.g. `aapt dump badging`) before
 device testing; a single follow-up push re-runs the build
 solo and settles the asset on the final tree.
+
+**v0.15.2 (2026-12-05)** is a no-behaviour-change re-release
+of v0.15.1, cut after an on-device "App not installed" report.
+The full install chain was audited and verified sound: the
+published v0.15.1 APK is a single universal APK (all three
+ABIs), zipaligned, v2-signed with the stable certificate
+(SHA-256 09814066…47fa — the same signer verified on every
+release since stable signing began), package
+`com.sujithchalla.campusconnect`, minSdk 24, and versionCodes
+have risen monotonically (…+12, +13, +14, +15). Nothing in the
+build could be found that blocks installs; the remaining
+suspects are device/download-side (a stale or partial
+download, or an on-phone copy signed by an older key). The
+fix for the race itself (issue #1 — a `concurrency:` group
+serializing this workflow) is prepared in
+`docs/build-apk-concurrency.patch`; it must be applied to
+`.github/workflows/build-apk.yml` through the GitHub web
+editor because the API integration cannot write workflow
+files (403).
