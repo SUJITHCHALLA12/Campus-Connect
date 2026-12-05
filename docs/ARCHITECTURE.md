@@ -501,3 +501,16 @@ settings) that can block the after-reboot restart.
   setting), and failed file/voice transfers are not retried
   automatically in the background (text messages are).
 - Range is classic BLE (~10–30 m); no mesh relaying yet.
+
+## Build & release note
+
+The Build APK workflow runs on every push to `main` and
+publishes `campus-connect.apk` to the `latest` release. When
+several pushes land minutes apart, their runs race: the asset
+ends up belonging to whichever run *finishes* last, which may
+be an older commit (observed 2026-12-05 with the three v0.13
+commits — all runs green, but the release briefly held the
+first commit's build). After batched pushes, verify the
+release APK's version (e.g. `aapt dump badging`) before
+device testing; a single follow-up push re-runs the build
+solo and settles the asset on the final tree.
