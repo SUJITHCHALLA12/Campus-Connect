@@ -18,6 +18,7 @@ import '../core/format.dart';
 import '../core/identity.dart';
 import '../data/chat_repository.dart';
 import '../data/models.dart';
+import '../services/background_mode.dart';
 import '../services/update_checker.dart';
 import '../transfer/fast_file_transfer.dart';
 import 'archived_screen.dart';
@@ -1718,10 +1719,12 @@ class _ProfilePage extends StatelessWidget {
           danger: true,
           onTap: () => _resetIdentity(context, identity),
         ),
+        const SizedBox(height: 8),
+        const _BackgroundModeSection(),
         const SizedBox(height: 24),
         Center(
           child: Text(
-            'Campus Connect v0.12 · BLE-first · encrypted v2',
+            'Campus Connect v0.13 · BLE-first · encrypted v2',
             style: GoogleFonts.dmSans(
               fontSize: 11,
               color: CcColors.textMuted,
@@ -2014,6 +2017,206 @@ class _ProfilePage extends StatelessWidget {
                 style: TextStyle(color: CcColors.errorRed)),
           ),
         ],
+      ),
+    );
+  }
+}
+
+// ─── Background mode (v0.13) ───────────────────────────────
+
+/// Profile section for background operation: the on/off toggle
+/// plus the honest platform states — notification permission
+/// denied, battery optimization that may stop the service, and
+/// OEM autostart guidance (MIUI and friends can block the
+/// after-reboot restart). Nothing here pretends a restriction
+/// away; each state names the problem and offers the system
+/// screen that fixes it.
+class _BackgroundModeSection extends StatefulWidget {
+  const _BackgroundModeSection();
+
+  @override
+  State<_BackgroundModeSection> createState() =>
+      _BackgroundModeSectionState();
+}
+
+class _BackgroundModeSectionState
+    extends State<_BackgroundModeSection> {
+  @override
+  void initState() {
+    super.initState();
+    // Fresh native facts (service running? battery exempt?)
+    // every time the Profile tab shows this section.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      context.read<BackgroundModeService>().refreshNativeState();
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bg = context.watch<BackgroundModeService>();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const _SectionTitle('Background mode'),
+        Container(
+          padding: const EdgeInsets.all(16),
+          decoration: CcGlass.panel(),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  const Icon(Icons.bluetooth_connected_rounded,
+                      color: CcColors.aquaCyan, size: 22),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      'Stay reachable in background',
+                      style: GoogleFonts.nunito(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w700,
+                        color: CcColors.textPrimary,
+                      ),
+                    ),
+                  ),
+                  Switch(
+                    value: bg.enabled,
+                    onChanged: (value) async {
+                      await bg.setEnabled(value);
+                      if (!context.mounted) return;
+                      if (bg.state ==
+                          BackgroundModeState.blockedNotifications) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                            content: Text(
+                                'Notifications are required for '
+                                'background mode — see below.'),
+                            duration: Duration(seconds: 3),
+                          ),
+                        );
+                      }
+                    },
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Text(
+                _statusText(bg),
+                style: GoogleFonts.dmSans(
+                  fontSize: 12,
+                  color: CcColors.textSecondary,
+                ),
+              ),
+              if (bg.state ==
+                  BackgroundModeState.blockedNotifications) ...[
+                const SizedBox(height: 10),
+                _bgActionButton(
+                  context,
+                  label: 'Open notification settings',
+                  onTap: () => bg.openAppSettingsPage(),
+                ),
+              ],
+              if (bg.enabled && !bg.batteryExempt) ...[
+                const SizedBox(height: 12),
+                Text(
+                  'Battery optimization is on for this app — '
+                  'Android may stop background mode to save '
+                  'battery. Allow unrestricted battery use to '
+                  'keep it reliable.',
+                  style: GoogleFonts.dmSans(
+                    fontSize: 12,
+                    color: CcColors.textSecondary,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                _bgActionButton(
+                  context,
+                  label: 'Allow unrestricted battery use',
+                  onTap: () async {
+                    final opened =
+                        await bg.requestBatteryExemption();
+                    if (!opened && context.mounted) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(
+                          content: Text(
+                              'Could not open the exemption dialog '
+                              '— find Campus Connect under '
+                              'Settings → Apps → Battery.'),
+                          duration: Duration(seconds: 3),
+                        ),
+                      );
+                    }
+                  },
+                ),
+              ],
+              if (bg.hasAutostartManager) ...[
+                const SizedBox(height: 12),
+                Text(
+                  'This phone maker (${bg.manufacturer}) can block '
+                  'apps from restarting after a reboot. Allow '
+                  'Campus Connect under Autostart so background '
+                  'mode comes back on its own.',
+                  style: GoogleFonts.dmSans(
+                    fontSize: 12,
+                    color: CcColors.textSecondary,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                _bgActionButton(
+                  context,
+                  label: 'Open autostart settings',
+                  onTap: () => bg.openAutostartSettings(),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  String _statusText(BackgroundModeService bg) {
+    switch (bg.state) {
+      case BackgroundModeState.off:
+        return 'Off — chats only work while the app is open.';
+      case BackgroundModeState.blockedNotifications:
+        return 'Blocked — Android denied the notification '
+            'permission. The background service needs it for its '
+            'persistent notification, so the mode stays off.';
+      case BackgroundModeState.on:
+        if (bg.serviceRunning) {
+          return 'On — new messages arrive and notify you with '
+              'the screen off, and queued messages send when a '
+              'friend comes back in range.';
+        }
+        return 'On — the service restarts when you reopen the '
+            'app if Android stops it.';
+    }
+  }
+
+  Widget _bgActionButton(
+    BuildContext context, {
+    required String label,
+    required VoidCallback onTap,
+  }) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        padding:
+            const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        decoration: BoxDecoration(
+          color: CcColors.aquaCore.withValues(alpha: 0.15),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: CcColors.aquaCyan, width: 1),
+        ),
+        child: Text(
+          label,
+          style: GoogleFonts.nunito(
+            fontSize: 13,
+            fontWeight: FontWeight.w700,
+            color: CcColors.aquaCyan,
+          ),
+        ),
       ),
     );
   }

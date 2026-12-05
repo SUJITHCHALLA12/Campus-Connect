@@ -337,3 +337,30 @@ authentication yet).
     render formatted; archive a chat from the list (swipe or
     long-press) and find it under Archived; Reply Privately from a
     group message opens the author's 1:1 chat with the quote set.
+20. Background receive (v0.13): on phone A enable Background mode
+    (Profile tab) and allow notifications; lock the screen / leave
+    the app. B sends a message → A shows a message notification;
+    opening the app shows the message stored with the right unread
+    count. A muted conversation must NOT notify.
+21. Background flush (v0.13): with A and B out of range, A sends B
+    a text (it shows failed). A enables Background mode and locks
+    the screen. Bring the phones together → without opening the
+    app on A, the message is delivered (B receives it once, no
+    duplicate; A's copy flips to delivered on the ack). Repeat
+    with a group message.
+22. Reboot recovery (v0.13): A has Background mode on → reboot A
+    → without opening the app, B (app open) sees A appear nearby
+    again and a message from B reaches A with a notification.
+    On Xiaomi/Redmi, repeat after granting Autostart; without it
+    the restart may be blocked — the app must say so in the
+    Background mode section rather than failing silently.
+23. Toggle honesty (v0.13): deny the notification permission when
+    switching Background mode on → the mode stays off and Profile
+    explains why, with a settings shortcut. With battery
+    optimization on (not exempt), the Background mode section
+    shows the warning and its button opens the exemption dialog.
+24. Service visibility (v0.13): with Background mode on, the
+    persistent "Campus Connect is on in the background"
+    notification is visible in the shade; switching the mode off
+    removes it. Force-stop the app → reopen → the service is
+    running again (self-heal) when the mode was left on.

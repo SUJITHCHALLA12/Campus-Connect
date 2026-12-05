@@ -1,4 +1,4 @@
-# Campus Connect — Architecture (v0.11)
+# Campus Connect — Architecture (v0.13)
 
 ## Decision log
 
@@ -12,12 +12,27 @@
 | 6 | **Plaintext v1, crypto as explicit milestone** | Shipping the transport first, then adding ECDH+AES-GCM. The privacy goal is recorded, not claimed. |
 | 7 | **M2 encryption: static X25519 identity keys + per-conversation AES-GCM (v0.11)** | One long-term identity key pair per install (private key in the platform keystore); HELLO carries the public key; the pairwise conversation key is HKDF-SHA256 over the ECDH secret. Static keys keep the exchange to zero extra round-trips and let the fast file paths encrypt to offline peers; the cost — no forward secrecy, no key authentication — is recorded in the M2 section, not hidden. |
 | 8 | **Chat interaction layer rides the existing packets + one new `read` packet (v0.12)** | WhatsApp-style interactions (reactions, edits, deletes, replies, forwards) already had packets; v0.12 adds only the read receipt to the wire. Everything else — star, pin, archive, mute, mark-unread, multi-select, search, unread divider — is local state (DB schema v6), so it works with any peer build and never touches the protocol. Deletes became tombstones so both sides render the deletion in place. Group read receipts go to the author only and the first one flips the tick (no per-member read state in v1). |
+| 9 | **Background operation: native foreground service + one shared cached engine (v0.13)** | A hand-written `connectedDevice` foreground service holds the process at foreground priority so the existing single Flutter engine keeps its BLE stack alive — no second engine, no second GATT stack, no new plugin (the WifiDirectHelper precedent). After a reboot or process kill the service revives the same engine headlessly (`backgroundMain` entrypoint, FlutterEngineCache) and the UI later attaches to it. The alternative — a background-isolate plugin running its own BLE stack — was rejected: two engines cannot share one radio coherently. |
 
 ## Component map
 
 ```
+android (hand-written Kotlin, no plugins):
+  WifiDirectHelper.kt  raw Wi-Fi Direct fallback (MethodChannel)
+  BackgroundService.kt foreground service (connectedDevice) that
+                       holds the process alive for background mode
+  BackgroundEngine.kt  the one cached Flutter engine shared by
+                       the UI and the headless background start
+  BackgroundBridge.kt  MethodChannel: service control, message
+                       notifications, battery/autostart settings
+  BootReceiver.kt      restarts the service after reboot when
+                       background mode was left on
 lib/
-  main.dart            bootstrap: DB → identity → repository → BLE → UI
+  main.dart            bootstrap: DB → identity → repository → BLE → UI;
+                       backgroundMain: headless entrypoint (v0.13)
+  services/
+    background_mode.dart toggle, native bridge, background
+                       message notifications (v0.13)
   app.dart             MaterialApp + aquatic "liquid glass" theme
   core/
     constants.dart     app name, timings (visual tokens in theme/)
@@ -355,6 +370,84 @@ Unit coverage: `test/m2_crypto_test.dart` — two-party key agreement,
 key persistence, payload + file tamper rejection, third-party
 isolation, v2 framing.
 
+## Background operation (v0.13)
+
+Until v0.12 chats only worked while the app was open: Android
+freezes or kills a backgrounded process, which stops BLE
+advertising/scanning and drops links. v0.13 adds an opt-in
+**Background mode** (Profile tab, off by default) built from
+hand-written Kotlin in the WifiDirectHelper pattern — no new
+plugins, and no change to the wire protocol or the database
+schema (still v6).
+
+**How it works.**
+
+- `BackgroundService` (Kotlin) is a foreground service of type
+  `connectedDevice` with the required persistent notification.
+  It does no Bluetooth work itself; it holds the app process at
+  foreground priority so the one Flutter engine — BLE stack,
+  repository, reconnect sweep — keeps running with the screen
+  off. `MainActivity` never destroys the engine with the host
+  any more (`shouldDestroyEngineWithHost() = false`).
+- **One engine, shared.** The engine lives in
+  `FlutterEngineCache` under a fixed id (`BackgroundEngine`).
+  A launcher start creates it via MainActivity as before
+  (`main()` entrypoint). If the process is restarted without a
+  UI — reboot via `BootReceiver`, or Android restarting the
+  sticky service after a kill — the service creates the engine
+  headlessly on the `backgroundMain` Dart entrypoint, which runs
+  the same bootstrap (DB → identity → repository → BLE → fast
+  transfer) minus the screens. When the user opens the app,
+  MainActivity attaches to that cached engine and
+  `backgroundMain` notices the view and runs the full UI on the
+  already-live services. There is never a second BLE stack.
+- **Incoming messages** are stored by the repository exactly as
+  in the foreground (unread counts included). The repository
+  announces each stored message on `incomingNotices`;
+  `BackgroundModeService` turns it into a system notification
+  (high-importance "Messages" channel) only when background
+  mode is on, the app is not in the foreground, and the
+  conversation is not muted.
+- **Outgoing flush.** The transport emits `linkUpEvents` when a
+  link's HELLO handshake completes. The repository's outbox
+  flush then retries `failed` outgoing **text** messages for
+  that peer — and for groups the peer belongs to — using the
+  manual resend contract (delete the failed row, send a fresh
+  id), so a peer can never receive a duplicate. Files/voice are
+  not auto-flushed: restarting a large transfer uninvited could
+  burn minutes of radio time; they keep tap-to-resend.
+- **Restart recovery.** The service is `START_STICKY`.
+  `BootReceiver` (BOOT_COMPLETED / QUICKBOOT_POWERON) restarts
+  it after a reboot **only if** the user left background mode
+  on — it reads the same `background_mode_enabled` key from
+  SharedPreferences' XML file, because no engine exists yet at
+  boot. Dart-side, `BackgroundModeService.load()` also
+  self-heals: mode on but service down (e.g. after a
+  force-stop + reopen) restarts the service.
+
+**Permissions & platform model** (targetSdk is the Flutter
+toolchain's, 35 in CI): `FOREGROUND_SERVICE` +
+`FOREGROUND_SERVICE_CONNECTED_DEVICE` (the latter required on
+API 34+ for this service type), `POST_NOTIFICATIONS` (API 33+
+runtime — asked when the toggle is switched on; denial leaves
+the mode off and the UI says so), `RECEIVE_BOOT_COMPLETED`,
+`REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` (lets the app *ask*;
+the user decides). The service is `exported=false`; the boot
+receiver is exported as system broadcasts require.
+
+**Battery honesty.** The BLE plugin exposes no scan-mode /
+duty-cycle setting (`startDiscovery` takes only service UUIDs),
+so scanning is continuous while background mode runs —
+advertising is low-duty by nature, and the reconnect/prune
+sweeps are 10 s timers, but a night in background mode will
+cost measurable battery. That trade is the user's: the mode is
+off by default, the persistent notification is always visible,
+and the Profile section surfaces the real restrictions instead
+of hiding them — battery optimization that may stop the
+service (with a shortcut to the exemption dialog) and OEM
+autostart managers (MIUI etc., with a shortcut to their
+settings) that can block the after-reboot restart.
+
 ## Data flow (sending "hi")
 
 1. `ChatScreen` builds `BlePacket.msg` → `ChatRepository.saveOutgoing` (status: sent).
@@ -385,6 +478,11 @@ isolation, v2 framing.
   search, unread divider, chat-list archive/mute/pin/mark-unread,
   Reply Privately, text formatting. See "Chat interaction layer"
   above.
+- **Background operation (DONE, v0.13):** opt-in foreground
+  service keeps BLE alive with the screen off; background
+  message notifications; outbox flush on reconnect; reboot /
+  process-kill recovery via a shared headless engine. See
+  "Background operation" above.
 - **M3 — Group chat:** local group sessions over the same transport.
 - **M4 — Internet relay (optional):** use the retained Supabase project as a
   store-and-forward relay for distant users; BLE stays the nearby path.
@@ -395,5 +493,11 @@ isolation, v2 framing.
 - Android only; BLE doesn't work on emulators — test on 2 physical phones.
 - Encryption is on between M2 builds; links to pre-M2 builds are
   plaintext (see M2). No forward secrecy / key authentication yet.
-- No background operation yet: chats work while the app is open.
+- Background mode (v0.13) keeps chats working with the app
+  backgrounded, but platform power management still applies:
+  OEM battery killers can stop the service (the app surfaces
+  the exemption/autostart settings), scanning is continuous
+  while the mode is on (the BLE plugin exposes no duty-cycle
+  setting), and failed file/voice transfers are not retried
+  automatically in the background (text messages are).
 - Range is classic BLE (~10–30 m); no mesh relaying yet.
