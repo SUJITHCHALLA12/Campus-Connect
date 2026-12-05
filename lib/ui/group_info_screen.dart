@@ -113,7 +113,9 @@ class GroupInfoScreen extends StatelessWidget {
               self: true,
             ),
             ...fresh.members.entries.map((e) => _memberRow(
+                  context: context,
                   name: e.value,
+                  userId: e.key,
                   badge:
                       e.key == fresh.ownerId ? 'Owner' : null,
                 )),
@@ -378,11 +380,13 @@ class GroupInfoScreen extends StatelessWidget {
   }
 
   Widget _memberRow({
+    BuildContext? context,
     required String name,
+    String? userId,
     String? badge,
     bool self = false,
   }) {
-    return Container(
+    final row = Container(
       margin: const EdgeInsets.only(bottom: 8),
       padding: const EdgeInsets.all(12),
       decoration: CcGlass.panel(radius: 18),
@@ -443,6 +447,98 @@ class GroupInfoScreen extends StatelessWidget {
               ),
             ),
         ],
+      ),
+    );
+    // Tapping another member opens their actions sheet (Block /
+    // Unblock, v0.15). Blocking is per peer, across all chats:
+    // their group messages stop landing too.
+    if (context == null || userId == null || self) return row;
+    return GestureDetector(
+      onTap: () => _showMemberActions(context, userId, name),
+      child: row,
+    );
+  }
+
+  /// Member actions sheet: Block / Unblock this peer. Blocking
+  /// drops everything from them (1:1 and group) silently; their
+  /// existing messages stay.
+  void _showMemberActions(
+      BuildContext context, String userId, String name) {
+    final repo = context.read<ChatRepository>();
+    final blocked = repo.isBlocked(userId);
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: CcColors.deepSea,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (sheetContext) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 40,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: Colors.white.withValues(alpha: 0.25),
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+              const SizedBox(height: 16),
+              GestureDetector(
+                onTap: () async {
+                  Navigator.of(sheetContext).pop();
+                  if (blocked) {
+                    await repo.unblockPeer(userId);
+                  } else {
+                    await repo.blockPeer(userId, peerName: name);
+                  }
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        content: Text(blocked
+                            ? 'Unblocked $name'
+                            : 'Blocked $name'),
+                        duration: const Duration(seconds: 2),
+                      ),
+                    );
+                  }
+                },
+                child: Container(
+                  padding: const EdgeInsets.symmetric(vertical: 14),
+                  decoration: CcGlass.panel(radius: 16),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Icon(
+                        blocked
+                            ? Icons.lock_open_rounded
+                            : Icons.block_rounded,
+                        color: blocked
+                            ? CcColors.aquaCyan
+                            : CcColors.errorRed,
+                        size: 20,
+                      ),
+                      const SizedBox(width: 10),
+                      Text(
+                        blocked ? 'Unblock $name' : 'Block $name',
+                        style: GoogleFonts.nunito(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w700,
+                          color: blocked
+                              ? CcColors.textPrimary
+                              : CcColors.errorRed,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }

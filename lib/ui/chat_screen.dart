@@ -12,6 +12,7 @@ import 'package:uuid/uuid.dart';
 import '../ble/ble_protocol.dart';
 import '../ble/ble_transport.dart';
 import '../ble/file_transfer.dart';
+import '../ble/peer_gate.dart';
 import '../core/constants.dart';
 import '../core/identity.dart';
 import '../core/theme/chat_theme_store.dart';
@@ -915,6 +916,7 @@ class _ChatScreenState extends State<ChatScreen> {
         .watch<ChatThemeStore>()
         .themeFor(widget.peerUserId);
     final connected = ble.linkForUser(widget.peerUserId) != null;
+    final blocked = repo.isBlocked(widget.peerUserId);
 
     return Scaffold(
       body: Stack(
@@ -930,7 +932,7 @@ class _ChatScreenState extends State<ChatScreen> {
                 else if (_searching)
                   _searchBar()
                 else
-                  _appBar(connected, theme),
+                  _appBar(connected, theme, blocked),
                 Expanded(
                   child: FutureBuilder<List<ChatMessage>>(
                     future:
@@ -1075,15 +1077,18 @@ class _ChatScreenState extends State<ChatScreen> {
                 if (_replyingTo != null && _selected.isEmpty)
                   _replyPreviewBar(),
                 if (_selected.isEmpty)
-                  GlassInputBar(
-                    controller: _controller,
-                    onSend: _send,
-                    isSending: _sending,
-                    onAttachImage: () =>
-                        _pickAndSendFile(FileType.image),
-                    onAttachFile: () => _pickAndSendFile(FileType.any),
-                    onVoiceMessage: (file) => _sendVoice(file),
-                  ),
+                  if (blocked)
+                    _blockedBanner()
+                  else
+                    GlassInputBar(
+                      controller: _controller,
+                      onSend: _send,
+                      isSending: _sending,
+                      onAttachImage: () =>
+                          _pickAndSendFile(FileType.image),
+                      onAttachFile: () => _pickAndSendFile(FileType.any),
+                      onVoiceMessage: (file) => _sendVoice(file),
+                    ),
               ],
             ),
           ),
@@ -1476,7 +1481,7 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
-  Widget _appBar(bool connected, ChatTheme theme) {
+  Widget _appBar(bool connected, ChatTheme theme, bool blocked) {
     return Container(
       padding: const EdgeInsets.fromLTRB(4, 8, 12, 8),
       decoration: BoxDecoration(
@@ -1517,34 +1522,41 @@ class _ChatScreenState extends State<ChatScreen> {
           ),
           const SizedBox(width: 10),
           Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  widget.peerName,
-                  style: GoogleFonts.nunito(
-                    fontSize: 17,
-                    fontWeight: FontWeight.w700,
-                    color: CcColors.textPrimary,
-                  ),
-                ),
-                GestureDetector(
-                  onTap: connected ? null : _reconnect,
-                  child: Text(
-                    connected
-                        ? _distanceM != null
-                            ? 'Nearby · ${_distanceM!.toStringAsFixed(3)} m away'
-                            : 'Nearby · connected'
-                        : 'Out of range · Tap to reconnect',
-                    style: GoogleFonts.dmSans(
-                      fontSize: 12,
-                      color: connected
-                          ? CcColors.onlineGreen
-                          : CcColors.textMuted,
+            child: GestureDetector(
+              onTap: _showPeerInfo,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    widget.peerName,
+                    style: GoogleFonts.nunito(
+                      fontSize: 17,
+                      fontWeight: FontWeight.w700,
+                      color: CcColors.textPrimary,
                     ),
                   ),
-                ),
-              ],
+                  GestureDetector(
+                    onTap: connected ? null : _reconnect,
+                    child: Text(
+                      blocked
+                          ? 'Blocked'
+                          : connected
+                              ? _distanceM != null
+                                  ? 'Nearby · ${_distanceM!.toStringAsFixed(3)} m away'
+                                  : 'Nearby · connected'
+                              : 'Out of range · Tap to reconnect',
+                      style: GoogleFonts.dmSans(
+                        fontSize: 12,
+                        color: blocked
+                            ? CcColors.errorRed
+                            : connected
+                                ? CcColors.onlineGreen
+                                : CcColors.textMuted,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
           if (connected)
@@ -1572,8 +1584,251 @@ class _ChatScreenState extends State<ChatScreen> {
                 color: CcColors.textPrimary),
             tooltip: 'Chat theme',
           ),
+          PopupMenuButton<String>(
+            icon: const Icon(Icons.more_vert_rounded,
+                color: CcColors.textPrimary),
+            color: CcColors.deepSea,
+            tooltip: 'More',
+            onSelected: (value) {
+              if (value == 'block') _confirmBlockPeer();
+              if (value == 'unblock') _unblockPeer();
+            },
+            itemBuilder: (_) => [
+              PopupMenuItem(
+                value: blocked ? 'unblock' : 'block',
+                child: Text(
+                  blocked
+                      ? 'Unblock ${widget.peerName}'
+                      : 'Block ${widget.peerName}',
+                  style: GoogleFonts.dmSans(
+                    color: blocked
+                        ? CcColors.textPrimary
+                        : CcColors.errorRed,
+                  ),
+                ),
+              ),
+            ],
+          ),
         ],
       ),
     );
+  }
+
+  /// Shown instead of the composer while the peer is blocked:
+  /// no sending, and a one-tap way back.
+  Widget _blockedBanner() {
+    return Container(
+      padding: const EdgeInsets.fromLTRB(16, 12, 8, 12),
+      decoration: BoxDecoration(
+        color: CcColors.abyss.withValues(alpha: 0.7),
+        border: Border(
+          top: BorderSide(
+            color: CcColors.glassBorder.withValues(alpha: 0.5),
+            width: 1,
+          ),
+        ),
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.block_rounded,
+              color: CcColors.errorRed, size: 20),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              'You blocked ${widget.peerName}. Their messages '
+              'won\'t reach you.',
+              style: GoogleFonts.dmSans(
+                fontSize: 13,
+                color: CcColors.textSecondary,
+              ),
+            ),
+          ),
+          TextButton(
+            onPressed: _unblockPeer,
+            child: Text('Unblock',
+                style: GoogleFonts.nunito(
+                    fontWeight: FontWeight.w800,
+                    color: CcColors.aquaCyan)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Peer info sheet (tap the chat header): who this is, whether
+  /// they're in range, and the Block / Unblock action.
+  void _showPeerInfo() {
+    final repo = context.read<ChatRepository>();
+    final ble = context.read<BleChatService>();
+    final blocked = repo.isBlocked(widget.peerUserId);
+    final connected = ble.linkForUser(widget.peerUserId) != null;
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: CcColors.deepSea,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (sheetContext) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 40,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: Colors.white.withValues(alpha: 0.25),
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+              const SizedBox(height: 16),
+              Container(
+                width: 64,
+                height: 64,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  gradient: CcColors.aquaGradient,
+                ),
+                child: Center(
+                  child: Text(
+                    widget.peerName.isEmpty
+                        ? '?'
+                        : widget.peerName[0].toUpperCase(),
+                    style: GoogleFonts.nunito(
+                      fontSize: 26,
+                      fontWeight: FontWeight.w800,
+                      color: Colors.white,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              Text(
+                widget.peerName,
+                style: GoogleFonts.nunito(
+                  fontSize: 18,
+                  fontWeight: FontWeight.w800,
+                  color: CcColors.textPrimary,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                blocked
+                    ? 'Blocked · ID ${PeerGate.shortIdFor(widget.peerUserId)}'
+                    : '${connected ? 'Nearby · connected' : 'Out of range'} · ID ${PeerGate.shortIdFor(widget.peerUserId)}',
+                style: GoogleFonts.dmSans(
+                  fontSize: 12,
+                  color: CcColors.textMuted,
+                ),
+              ),
+              const SizedBox(height: 16),
+              GestureDetector(
+                onTap: () {
+                  Navigator.of(sheetContext).pop();
+                  if (blocked) {
+                    _unblockPeer();
+                  } else {
+                    _confirmBlockPeer();
+                  }
+                },
+                child: Container(
+                  padding: const EdgeInsets.symmetric(vertical: 14),
+                  decoration: CcGlass.panel(radius: 16),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Icon(
+                        blocked
+                            ? Icons.lock_open_rounded
+                            : Icons.block_rounded,
+                        color: blocked
+                            ? CcColors.aquaCyan
+                            : CcColors.errorRed,
+                        size: 20,
+                      ),
+                      const SizedBox(width: 10),
+                      Text(
+                        blocked ? 'Unblock' : 'Block',
+                        style: GoogleFonts.nunito(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w700,
+                          color: blocked
+                              ? CcColors.textPrimary
+                              : CcColors.errorRed,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Confirm-then-block from this chat. Silent for the peer;
+  /// history stays; the composer is replaced by the blocked
+  /// banner (see build).
+  Future<void> _confirmBlockPeer() async {
+    final repo = context.read<ChatRepository>();
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (_) => AlertDialog(
+        backgroundColor: CcColors.deepSea,
+        shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(20)),
+        title: Text('Block ${widget.peerName}?',
+            style: GoogleFonts.nunito(
+                fontWeight: FontWeight.w700,
+                color: CcColors.textPrimary)),
+        content: Text(
+          'They won\'t be able to reach you: connection attempts '
+          'and messages from them are dropped silently. Your chat '
+          'history stays. You can unblock them any time under '
+          'Profile → Blocked peers.',
+          style: GoogleFonts.dmSans(color: CcColors.textSecondary),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: Text('Cancel',
+                style: GoogleFonts.nunito(color: CcColors.textMuted)),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: Text('Block',
+                style: GoogleFonts.nunito(
+                    fontWeight: FontWeight.w800,
+                    color: CcColors.errorRed)),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    await repo.blockPeer(widget.peerUserId, peerName: widget.peerName);
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Blocked ${widget.peerName}'),
+          duration: const Duration(seconds: 2),
+        ),
+      );
+    }
+  }
+
+  Future<void> _unblockPeer() async {
+    final repo = context.read<ChatRepository>();
+    await repo.unblockPeer(widget.peerUserId);
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Unblocked ${widget.peerName}'),
+          duration: const Duration(seconds: 2),
+        ),
+      );
+    }
   }
 }

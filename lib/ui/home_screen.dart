@@ -13,6 +13,7 @@ import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../ble/ble_transport.dart';
+import '../ble/peer_gate.dart';
 import '../core/constants.dart';
 import '../core/format.dart';
 import '../core/identity.dart';
@@ -21,6 +22,7 @@ import '../services/background_mode.dart';
 import '../services/update_checker.dart';
 import '../transfer/fast_file_transfer.dart';
 import 'archived_screen.dart';
+import 'blocked_peers_screen.dart';
 import 'chat_screen.dart';
 import 'create_group_screen.dart';
 import 'group_chat_screen.dart';
@@ -50,6 +52,12 @@ class _HomeScreenState extends State<HomeScreen>
   bool _bluetoothOff = false;
   bool _updateChecked = false;
 
+  /// Connection-request prompt state (v0.15): the repository
+  /// listener pops the Accept / Reject / Block dialog the moment
+  /// a stranger's request is held, one at a time.
+  ChatRepository? _repoRef;
+  bool _promptShowing = false;
+
   @override
   void initState() {
     super.initState();
@@ -58,9 +66,106 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final repo = context.read<ChatRepository>();
+    if (!identical(repo, _repoRef)) {
+      _repoRef?.removeListener(_onRepoChanged);
+      _repoRef = repo;
+      repo.addListener(_onRepoChanged);
+    }
+  }
+
+  @override
   void dispose() {
+    _repoRef?.removeListener(_onRepoChanged);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
+  }
+
+  /// Shows the connection-request prompt for the oldest waiting
+  /// request, if none is on screen already. Called whenever the
+  /// repository changes (a request arriving is one such change)
+  /// and again after each decision, to drain the queue.
+  void _onRepoChanged() {
+    if (!mounted || _promptShowing) return;
+    final repo = _repoRef;
+    if (repo == null || repo.pendingPeerRequests.isEmpty) return;
+    final request = repo.pendingPeerRequests.first;
+    _promptShowing = true;
+    _showPeerRequestDialog(request).then((decision) async {
+      _promptShowing = false;
+      if (decision != null) {
+        switch (decision) {
+          case PeerDecision.accept:
+            await repo.acceptPeerRequest(request.userId);
+          case PeerDecision.reject:
+            repo.rejectPeerRequest(request.userId);
+          case PeerDecision.block:
+            await repo.blockPeer(
+              request.userId,
+              peerName: request.displayName,
+            );
+        }
+      }
+      if (mounted) _onRepoChanged();
+    });
+  }
+
+  /// The Accept / Reject / Block prompt for one held connection
+  /// request. Not dismissible by tapping out or pressing back —
+  /// the request waits for an explicit answer (the banner on the
+  /// home shell re-opens it if the app was backgrounded).
+  Future<PeerDecision?> _showPeerRequestDialog(
+      PendingPeerRequest request) {
+    return showDialog<PeerDecision>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => PopScope(
+        canPop: false,
+        child: AlertDialog(
+          backgroundColor: CcColors.deepSea,
+          shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(20)),
+          title: Text('Connection request',
+              style: GoogleFonts.nunito(
+                  fontWeight: FontWeight.w700,
+                  color: CcColors.textPrimary)),
+          content: Text(
+            '${request.displayName} wants to connect and chat. '
+            'You have no conversation with them yet.\n\n'
+            'Accept starts the chat. Reject ends this connection '
+            'attempt — they only see that it didn\'t go through. '
+            'Block stops them from reaching you again.',
+            style: GoogleFonts.dmSans(color: CcColors.textSecondary),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () =>
+                  Navigator.of(context).pop(PeerDecision.block),
+              child: Text('Block',
+                  style: GoogleFonts.nunito(
+                      fontWeight: FontWeight.w700,
+                      color: CcColors.errorRed)),
+            ),
+            TextButton(
+              onPressed: () =>
+                  Navigator.of(context).pop(PeerDecision.reject),
+              child: Text('Reject',
+                  style: GoogleFonts.nunito(color: CcColors.textMuted)),
+            ),
+            TextButton(
+              onPressed: () =>
+                  Navigator.of(context).pop(PeerDecision.accept),
+              child: Text('Accept',
+                  style: GoogleFonts.nunito(
+                      fontWeight: FontWeight.w800,
+                      color: CcColors.aquaCyan)),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   /// The user may have flipped Bluetooth on in system settings while
@@ -373,6 +478,7 @@ class _HomeScreenState extends State<HomeScreen>
               children: [
                 if (_bottom != 0) _header(),
                 if (_bluetoothOff) _bluetoothBanner(),
+                _peerRequestBanner(),
                 Expanded(
                   child: _starting
                       ? const Center(
@@ -398,6 +504,52 @@ class _HomeScreenState extends State<HomeScreen>
       bottomNavigationBar: _starting || _error != null
           ? null
           : _bottomNav(),
+    );
+  }
+
+  /// Slim banner while connection requests wait unanswered
+  /// (v0.15) — e.g. one arrived while the app was backgrounded
+  /// and only its notification was seen. Tapping re-opens the
+  /// prompt.
+  Widget _peerRequestBanner() {
+    if (_starting || _error != null) return const SizedBox.shrink();
+    final pending = context.watch<ChatRepository>().pendingPeerRequests;
+    if (pending.isEmpty) return const SizedBox.shrink();
+    final first = pending.first;
+    return GestureDetector(
+      onTap: _onRepoChanged,
+      child: Container(
+        margin: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+        padding:
+            const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        decoration: BoxDecoration(
+          color: CcColors.deepSea,
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(
+            color: CcColors.aquaCyan.withValues(alpha: 0.6),
+          ),
+        ),
+        child: Row(
+          children: [
+            const Icon(Icons.person_add_alt_1_rounded,
+                color: CcColors.aquaCyan, size: 20),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                pending.length == 1
+                    ? '${first.displayName} wants to connect — tap to review.'
+                    : '${pending.length} connection requests waiting — tap to review.',
+                style: GoogleFonts.dmSans(
+                  fontSize: 13,
+                  color: CcColors.textSecondary,
+                ),
+              ),
+            ),
+            const Icon(Icons.chevron_right_rounded,
+                color: CcColors.textMuted, size: 20),
+          ],
+        ),
+      ),
     );
   }
 
@@ -869,7 +1021,9 @@ class _ConversationTile extends StatelessWidget {
 }
 
 /// Bottom-sheet actions for a chat-list row: pin / mute /
-/// mark unread / archive. All local-only state.
+/// mark unread / archive. All local-only state. [onBlock] is
+/// offered for 1:1 chats only (v0.15) — blocking is per peer,
+/// not per group.
 void _showChatListMenu(
   BuildContext context, {
   required bool pinned,
@@ -879,6 +1033,7 @@ void _showChatListMenu(
   required VoidCallback onToggleMute,
   required VoidCallback onToggleMarkUnread,
   required VoidCallback onArchive,
+  VoidCallback? onBlock,
 }) {
   Widget option(IconData icon, String label, VoidCallback onTap) {
     return GestureDetector(
@@ -949,11 +1104,67 @@ void _showChatListMenu(
               onToggleMarkUnread,
             ),
             option(Icons.archive_outlined, 'Archive', onArchive),
+            if (onBlock != null)
+              option(Icons.block_rounded, 'Block', onBlock),
           ],
         ),
       ),
     ),
   );
+}
+
+/// Confirm-then-block for a 1:1 peer (v0.15). Blocking is silent
+/// for the peer — their attempts and messages simply stop
+/// landing — and the chat history stays untouched.
+Future<void> _confirmBlockPeer(
+  BuildContext context,
+  ChatRepository repo,
+  String userId,
+  String name,
+) async {
+  final confirmed = await showDialog<bool>(
+    context: context,
+    builder: (_) => AlertDialog(
+      backgroundColor: CcColors.deepSea,
+      shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(20)),
+      title: Text('Block $name?',
+          style: GoogleFonts.nunito(
+              fontWeight: FontWeight.w700,
+              color: CcColors.textPrimary)),
+      content: Text(
+        'They won\'t be able to reach you: connection attempts '
+        'and messages from them are dropped silently. Your chat '
+        'history stays. You can unblock them any time under '
+        'Profile → Blocked peers.',
+        style: GoogleFonts.dmSans(color: CcColors.textSecondary),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(false),
+          child: Text('Cancel',
+              style: GoogleFonts.nunito(color: CcColors.textMuted)),
+        ),
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(true),
+          child: Text('Block',
+              style: GoogleFonts.nunito(
+                  fontWeight: FontWeight.w800,
+                  color: CcColors.errorRed)),
+        ),
+      ],
+    ),
+  );
+  if (confirmed != true) return;
+  await repo.blockPeer(userId, peerName: name);
+  if (context.mounted) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('Blocked $name'),
+        duration: const Duration(seconds: 2),
+      ),
+    );
+  }
 }
 
 /// Slim entry row at the top of the Chats list (Archived, Starred).
@@ -1423,6 +1634,12 @@ class _ChatsList extends StatelessWidget {
                       c.peerUserId,
                       archived: true,
                     ),
+                    onBlock: () => _confirmBlockPeer(
+                      context,
+                      repo,
+                      c.peerUserId,
+                      c.peerName,
+                    ),
                   ),
                 ),
               );
@@ -1649,7 +1866,9 @@ class _ProfilePage extends StatelessWidget {
   Widget build(BuildContext context) {
     final identity = context.watch<IdentityStore>();
     final ble = context.watch<BleChatService>();
+    final repo = context.watch<ChatRepository>();
     final btOn = ble.btState == BluetoothLowEnergyState.poweredOn;
+    final blockedCount = repo.blockedPeers.length;
 
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
@@ -1706,6 +1925,19 @@ class _ProfilePage extends StatelessWidget {
         ),
         _option(
           context,
+          icon: Icons.block_rounded,
+          title: 'Blocked peers',
+          subtitle: blockedCount == 0
+              ? 'Nobody is blocked'
+              : '$blockedCount blocked',
+          onTap: () => Navigator.of(context).push(
+            MaterialPageRoute(
+              builder: (_) => const BlockedPeersScreen(),
+            ),
+          ),
+        ),
+        _option(
+          context,
           icon: Icons.info_outline_rounded,
           title: 'About Campus Connect',
           onTap: () => _about(context),
@@ -1723,7 +1955,7 @@ class _ProfilePage extends StatelessWidget {
         const SizedBox(height: 24),
         Center(
           child: Text(
-            'Campus Connect v0.13 · BLE-first · encrypted v2',
+            'Campus Connect v0.15 · BLE-first · encrypted v2',
             style: GoogleFonts.dmSans(
               fontSize: 11,
               color: CcColors.textMuted,
