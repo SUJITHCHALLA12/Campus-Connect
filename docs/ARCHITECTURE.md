@@ -1,4 +1,4 @@
-# Campus Connect — Architecture (v0.13)
+# Campus Connect — Architecture (v0.14)
 
 ## Decision log
 
@@ -483,6 +483,14 @@ settings) that can block the after-reboot restart.
   message notifications; outbox flush on reconnect; reboot /
   process-kill recovery via a shared headless engine. See
   "Background operation" above.
+- **Full code audit + hardening (DONE, v0.14):** the frame codec
+  refuses payloads over the 255-frame cap instead of silently
+  truncating them (the send now fails honestly); stop() removes
+  the hosted GATT service so a stop → start cycle (chat-list
+  pull-to-refresh) can re-register it; chat history loads the
+  most recent 500 messages instead of the oldest 500; the Wi-Fi
+  Direct receiver caps incoming files (128 MiB) and deletes
+  partial transfers. No wire-protocol, crypto or schema change.
 - **M3 — Group chat:** local group sessions over the same transport.
 - **M4 — Internet relay (optional):** use the retained Supabase project as a
   store-and-forward relay for distant users; BLE stays the nearby path.
