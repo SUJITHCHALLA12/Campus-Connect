@@ -15,6 +15,19 @@ class MessageActionCallbacks {
   final VoidCallback onDeleteForMe;
   final VoidCallback? onDeleteForEveryone;
 
+  /// Star / unstar this message (local-only).
+  final VoidCallback onToggleStar;
+
+  /// Pin / unpin this message in the conversation (local-only).
+  final VoidCallback onTogglePin;
+
+  /// Enter multi-select mode with this message selected.
+  final VoidCallback onSelect;
+
+  /// Group chats only: reply to this message in the author's 1:1
+  /// chat. Null in 1:1 chats (item hidden).
+  final VoidCallback? onReplyPrivately;
+
   const MessageActionCallbacks({
     required this.onReply,
     required this.onReact,
@@ -24,16 +37,21 @@ class MessageActionCallbacks {
     required this.onInfo,
     required this.onDeleteForMe,
     this.onDeleteForEveryone,
+    required this.onToggleStar,
+    required this.onTogglePin,
+    required this.onSelect,
+    this.onReplyPrivately,
   });
 }
 
 /// WhatsApp-style long-press menu: a compact popup anchored at the
 /// pressed message (not a bottom sheet), with a quick-reaction row on
 /// top — six emojis plus a "+" that opens the full reaction grid —
-/// then Reply / Copy / React / Edit / Forward / Info / Delete.
-/// Edit is only offered when [canEdit] is true (own text message,
-/// within 5 minutes of sending); delete-for-everyone only for own
-/// messages. [anchor] is the global position of the long-press.
+/// then Reply / Copy / React / Edit / Forward / Star / Pin / Info /
+/// Select / Delete. Edit is only offered when [canEdit] is true (own
+/// text message, within 15 minutes of sending); delete-for-everyone
+/// only for own messages. [anchor] is the global position of the
+/// long-press.
 Future<void> showMessageActionsMenu(
   BuildContext context, {
   required Offset anchor,
@@ -91,6 +109,12 @@ Future<void> showMessageActionsMenu(
         label: 'Reply',
         onTap: callbacks.onReply,
       ),
+      if (callbacks.onReplyPrivately != null)
+        _menuItem(
+          icon: Icons.lock_outline_rounded,
+          label: 'Reply privately',
+          onTap: () => callbacks.onReplyPrivately?.call(),
+        ),
       if (message.kind == MessageKind.text && callbacks.onCopy != null)
         _menuItem(
           icon: Icons.copy_rounded,
@@ -118,9 +142,24 @@ Future<void> showMessageActionsMenu(
         onTap: callbacks.onForward,
       ),
       _menuItem(
+        icon: message.starred ? Icons.star_rounded : Icons.star_outline_rounded,
+        label: message.starred ? 'Unstar' : 'Star',
+        onTap: callbacks.onToggleStar,
+      ),
+      _menuItem(
+        icon: Icons.push_pin_outlined,
+        label: message.pinned ? 'Unpin' : 'Pin',
+        onTap: callbacks.onTogglePin,
+      ),
+      _menuItem(
         icon: Icons.info_outline_rounded,
         label: 'Info',
         onTap: callbacks.onInfo,
+      ),
+      _menuItem(
+        icon: Icons.check_circle_outline_rounded,
+        label: 'Select',
+        onTap: callbacks.onSelect,
       ),
       _menuItem(
         icon: Icons.delete_outline_rounded,

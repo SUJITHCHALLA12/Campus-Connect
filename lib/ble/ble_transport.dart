@@ -707,6 +707,11 @@ class BleChatService extends ChangeNotifier {
               name: identity.displayName,
             )));
         break;
+      case 'read':
+        // Read receipt: hand to the repository. Receipts are never
+        // acked themselves (that would ping-pong forever).
+        _incoming.add(packet);
+        break;
     }
     notifyListeners();
   }

@@ -16,6 +16,7 @@ import '../core/identity.dart';
 import '../data/chat_repository.dart';
 import '../data/models.dart';
 import '../transfer/fast_file_transfer.dart';
+import 'chat_screen.dart';
 import 'forward_screen.dart';
 import 'group_info_screen.dart';
 import 'message_actions.dart';
@@ -41,11 +42,43 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
   bool _sending = false;
   ChatMessage? _replyingTo;
 
+  /// Multi-select mode: selected message ids (empty = not selecting).
+  final Set<String> _selected = {};
+
+  /// Per-message keys for jump-to-message.
+  final Map<String, GlobalKey> _itemKeys = {};
+
+  /// Latest list from the repository, cached for callbacks.
+  List<ChatMessage> _lastMessages = const [];
+
+  /// First unread incoming message when the group was opened.
+  String? _firstUnreadId;
+
+  bool _searching = false;
+  String _searchQuery = '';
+  int _searchIndex = 0;
+  bool _jumpGuard = false;
+
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      context.read<ChatRepository>().markGroupOpen(widget.group.id);
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      final repo = context.read<ChatRepository>();
+      // Capture the unread divider BEFORE markGroupOpen zeroes it.
+      final group = repo.groupById(widget.group.id);
+      final unread = group?.unread ?? 0;
+      if (unread > 0) {
+        final msgs = await repo.messagesFor(widget.group.id);
+        final incoming = msgs
+            .where((m) => m.direction == MessageDirection.incoming)
+            .toList();
+        if (incoming.length >= unread && mounted) {
+          setState(() {
+            _firstUnreadId = incoming[incoming.length - unread].id;
+          });
+        }
+      }
+      await repo.markGroupOpen(widget.group.id);
     });
   }
 
@@ -229,11 +262,13 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
 
   void _showActions(ChatMessage message, Offset anchor) {
     final isOwn = message.direction == MessageDirection.outgoing;
+    // Edit window: own text message, within 15 minutes of sending.
     final canEdit = isOwn &&
+        !message.deleted &&
         message.kind == MessageKind.text &&
         message.status != MessageStatus.failed &&
         DateTime.now().millisecondsSinceEpoch - message.ts <
-            5 * 60 * 1000;
+            15 * 60 * 1000;
     showMessageActionsMenu(
       context,
       anchor: anchor,
@@ -244,7 +279,7 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
         onReply: () => setState(() => _replyingTo = message),
         onReact: (emoji) => _react(message, emoji),
         onEdit: canEdit ? () => _editMessage(message) : null,
-        onCopy: message.kind == MessageKind.text
+        onCopy: message.kind == MessageKind.text && !message.deleted
             ? () async {
                 await Clipboard.setData(
                     ClipboardData(text: message.text));
@@ -262,7 +297,7 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
         onInfo: () => _showInfo(message),
         onDeleteForMe: () =>
             context.read<ChatRepository>().deleteMessageLocal(message.id),
-        onDeleteForEveryone: isOwn
+        onDeleteForEveryone: isOwn && !message.deleted
             ? () async {
                 final identity = context.read<IdentityStore>();
                 final packet = BlePacket.deleteMsg(
@@ -272,9 +307,34 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
                   groupId: widget.group.id,
                 );
                 await _fanOut(packet);
+                // Tombstone locally too — both sides render
+                // "This message was deleted".
                 await context
                     .read<ChatRepository>()
-                    .deleteMessageLocal(message.id);
+                    .tombstoneMessage(message.id);
+              }
+            : null,
+        onToggleStar: () =>
+            context.read<ChatRepository>().toggleStar(message.id),
+        onTogglePin: () => context
+            .read<ChatRepository>()
+            .setMessagePinned(message.id, !message.pinned),
+        onSelect: () => setState(() => _selected.add(message.id)),
+        onReplyPrivately: !isOwn && !message.deleted
+            ? () {
+                // Open the author's 1:1 chat with this message
+                // attached as the reply quote.
+                final group = _currentGroup();
+                Navigator.of(context).push(
+                  MaterialPageRoute(
+                    builder: (_) => ChatScreen(
+                      peerUserId: message.senderId,
+                      peerName:
+                          group.members[message.senderId] ?? 'Someone',
+                      initialReplyTo: message,
+                    ),
+                  ),
+                );
               }
             : null,
       ),
@@ -343,11 +403,14 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
     await _fanOut(packet);
   }
 
+  String _timeLabel(int ts) {
+    final dt = DateTime.fromMillisecondsSinceEpoch(ts);
+    return '${dt.hour % 12 == 0 ? 12 : dt.hour % 12}:${dt.minute.toString().padLeft(2, '0')} ${dt.hour < 12 ? 'AM' : 'PM'}';
+  }
+
   void _showInfo(ChatMessage message) {
-    final sent = DateTime.fromMillisecondsSinceEpoch(message.ts);
-    final sentLabel =
-        '${sent.hour % 12 == 0 ? 12 : sent.hour % 12}:${sent.minute.toString().padLeft(2, '0')} ${sent.hour < 12 ? 'AM' : 'PM'}';
     final statusLabel = switch (message.status) {
+      MessageStatus.read => 'Read',
       MessageStatus.delivered => 'Delivered',
       MessageStatus.failed => 'Failed',
       MessageStatus.sending => 'Sending…',
@@ -358,6 +421,18 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
       MessageKind.file => 'File',
       MessageKind.voice => 'Voice',
     };
+    final lines = StringBuffer()
+      ..writeln('Type: $typeLabel')
+      ..writeln('Sent: ${_timeLabel(message.ts)}')
+      ..writeln('Status: $statusLabel');
+    if (message.deliveredAt != null) {
+      lines.writeln('Delivered: ${_timeLabel(message.deliveredAt!)}');
+    }
+    if (message.readAt != null) {
+      lines.writeln('Read: ${_timeLabel(message.readAt!)}');
+    }
+    if (message.edited) lines.writeln('Edited: yes');
+    if (message.deleted) lines.writeln('Deleted for everyone');
     showDialog(
       context: context,
       builder: (_) => AlertDialog(
@@ -369,8 +444,7 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
                 fontWeight: FontWeight.w700,
                 color: CcColors.textPrimary)),
         content: Text(
-          'Type: $typeLabel\nSent: $sentLabel\nStatus: $statusLabel\n'
-          '${message.edited ? 'Edited: yes' : ''}',
+          lines.toString().trim(),
           style: GoogleFonts.dmSans(
               color: CcColors.textSecondary, fontSize: 14),
         ),
@@ -389,6 +463,12 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
       MaterialPageRoute(builder: (_) => const ForwardScreen()),
     );
     if (target == null || !mounted) return;
+    await _forwardTo(message, target);
+  }
+
+  /// Sends one forwarded copy of [message] to [target].
+  Future<void> _forwardTo(
+      ChatMessage message, ForwardTarget target) async {
     if (message.kind != MessageKind.text) {
       // Files/voice forward to 1:1 chats only (group file transfer
       // is not built yet) — and this screen has no file sender.
@@ -449,6 +529,315 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
         ),
       );
     }
+  }
+
+  // ─── Jump to message / search / selection ─────────────────
+
+  GlobalKey _keyFor(String id) =>
+      _itemKeys.putIfAbsent(id, () => GlobalKey());
+
+  void _jumpToMessage(String id) {
+    final index = _lastMessages.indexWhere((m) => m.id == id);
+    if (index == -1) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Original message is not available.'),
+          duration: Duration(seconds: 2),
+        ),
+      );
+      return;
+    }
+    _jumpGuard = true;
+    if (_scroll.hasClients) {
+      final target = (index * 92.0)
+          .clamp(0.0, _scroll.position.maxScrollExtent);
+      _scroll.jumpTo(target);
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final keyContext = _itemKeys[id]?.currentContext;
+      if (keyContext != null) {
+        Scrollable.ensureVisible(
+          keyContext,
+          alignment: 0.35,
+          duration: const Duration(milliseconds: 300),
+          curve: Curves.easeOut,
+        );
+      }
+      Future.delayed(const Duration(milliseconds: 700), () {
+        _jumpGuard = false;
+      });
+    });
+  }
+
+  List<ChatMessage> get _searchMatches {
+    if (_searchQuery.isEmpty) return const [];
+    final q = _searchQuery.toLowerCase();
+    return _lastMessages
+        .where((m) =>
+            !m.deleted && m.text.toLowerCase().contains(q))
+        .toList();
+  }
+
+  void _jumpToMatch(int delta) {
+    final matches = _searchMatches;
+    if (matches.isEmpty) return;
+    setState(() {
+      _searchIndex = (_searchIndex + delta) % matches.length;
+      if (_searchIndex < 0) _searchIndex += matches.length;
+    });
+    _jumpToMessage(matches[_searchIndex].id);
+  }
+
+  void _toggleSelected(ChatMessage m) {
+    setState(() {
+      if (!_selected.remove(m.id)) _selected.add(m.id);
+    });
+  }
+
+  Future<void> _bulkForward() async {
+    final chosen = _lastMessages
+        .where((m) =>
+            _selected.contains(m.id) &&
+            !m.deleted &&
+            m.kind == MessageKind.text)
+        .toList();
+    if (chosen.isEmpty) {
+      if (mounted) setState(_selected.clear);
+      return;
+    }
+    final target = await Navigator.of(context).push<ForwardTarget>(
+      MaterialPageRoute(builder: (_) => const ForwardScreen()),
+    );
+    if (target == null || !mounted) return;
+    for (final m in chosen) {
+      await _forwardTo(m, target);
+    }
+    if (mounted) setState(_selected.clear);
+  }
+
+  Future<void> _bulkDelete() async {
+    final repo = context.read<ChatRepository>();
+    for (final id in _selected.toList()) {
+      await repo.deleteMessageLocal(id);
+    }
+    if (mounted) setState(_selected.clear);
+  }
+
+  Future<void> _bulkStar() async {
+    final repo = context.read<ChatRepository>();
+    final chosen = _lastMessages
+        .where((m) => _selected.contains(m.id))
+        .toList();
+    final target = chosen.any((m) => !m.starred);
+    for (final m in chosen) {
+      if (m.starred != target) await repo.toggleStar(m.id);
+    }
+    if (mounted) setState(_selected.clear);
+  }
+
+  /// App bar replacement while multi-select is active.
+  Widget _selectionBar() {
+    return Container(
+      padding: const EdgeInsets.fromLTRB(4, 8, 12, 8),
+      decoration: BoxDecoration(
+        color: CcColors.abyss.withValues(alpha: 0.7),
+        border: Border(
+          bottom: BorderSide(
+            color: CcColors.glassBorder.withValues(alpha: 0.5),
+            width: 1,
+          ),
+        ),
+      ),
+      child: Row(
+        children: [
+          IconButton(
+            onPressed: () => setState(_selected.clear),
+            icon: const Icon(Icons.close_rounded,
+                color: CcColors.textPrimary),
+          ),
+          Expanded(
+            child: Text(
+              '${_selected.length} selected',
+              style: GoogleFonts.nunito(
+                fontSize: 17,
+                fontWeight: FontWeight.w700,
+                color: CcColors.textPrimary,
+              ),
+            ),
+          ),
+          IconButton(
+            onPressed: _bulkStar,
+            icon: const Icon(Icons.star_outline_rounded,
+                color: CcColors.textPrimary),
+            tooltip: 'Star',
+          ),
+          IconButton(
+            onPressed: _bulkForward,
+            icon: const Icon(Icons.forward_rounded,
+                color: CcColors.textPrimary),
+            tooltip: 'Forward',
+          ),
+          IconButton(
+            onPressed: _bulkDelete,
+            icon: const Icon(Icons.delete_outline_rounded,
+                color: CcColors.textPrimary),
+            tooltip: 'Delete for me',
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// App bar replacement while searching inside this group.
+  Widget _searchBar() {
+    final matches = _searchMatches;
+    return Container(
+      padding: const EdgeInsets.fromLTRB(4, 8, 8, 8),
+      decoration: BoxDecoration(
+        color: CcColors.abyss.withValues(alpha: 0.7),
+        border: Border(
+          bottom: BorderSide(
+            color: CcColors.glassBorder.withValues(alpha: 0.5),
+            width: 1,
+          ),
+        ),
+      ),
+      child: Row(
+        children: [
+          IconButton(
+            onPressed: () => setState(() {
+              _searching = false;
+              _searchQuery = '';
+            }),
+            icon: const Icon(Icons.arrow_back_rounded,
+                color: CcColors.textPrimary),
+          ),
+          Expanded(
+            child: TextField(
+              autofocus: true,
+              style: GoogleFonts.dmSans(color: CcColors.textPrimary),
+              decoration: InputDecoration(
+                hintText: 'Search in this group…',
+                hintStyle:
+                    GoogleFonts.dmSans(color: CcColors.textMuted),
+                border: InputBorder.none,
+              ),
+              onChanged: (v) => setState(() {
+                _searchQuery = v.trim();
+                _searchIndex = 0;
+              }),
+              onSubmitted: (_) => _jumpToMatch(0),
+            ),
+          ),
+          if (_searchQuery.isNotEmpty)
+            Text(
+              matches.isEmpty
+                  ? '0 results'
+                  : '${_searchIndex + 1}/${matches.length}',
+              style: GoogleFonts.dmSans(
+                fontSize: 12,
+                color: CcColors.textMuted,
+              ),
+            ),
+          IconButton(
+            onPressed: matches.isEmpty ? null : () => _jumpToMatch(-1),
+            icon: const Icon(Icons.keyboard_arrow_up_rounded,
+                color: CcColors.textPrimary),
+            tooltip: 'Previous match',
+          ),
+          IconButton(
+            onPressed: matches.isEmpty ? null : () => _jumpToMatch(1),
+            icon: const Icon(Icons.keyboard_arrow_down_rounded,
+                color: CcColors.textPrimary),
+            tooltip: 'Next match',
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Slim banner under the app bar showing the pinned message.
+  Widget _pinnedBanner(ChatMessage pinned) {
+    return GestureDetector(
+      onTap: () => _jumpToMessage(pinned.id),
+      child: Container(
+        padding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
+        decoration: BoxDecoration(
+          color: CcColors.abyss.withValues(alpha: 0.7),
+          border: Border(
+            bottom: BorderSide(
+              color: CcColors.glassBorder.withValues(alpha: 0.5),
+              width: 1,
+            ),
+          ),
+        ),
+        child: Row(
+          children: [
+            const Icon(Icons.push_pin_rounded,
+                size: 16, color: CcColors.aquaCore),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Pinned message',
+                    style: GoogleFonts.nunito(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w800,
+                      color: CcColors.aquaCore,
+                    ),
+                  ),
+                  Text(
+                    pinned.deleted
+                        ? 'This message was deleted'
+                        : _quoteText(pinned),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: GoogleFonts.dmSans(
+                      fontSize: 13,
+                      color: CcColors.textMuted,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            IconButton(
+              onPressed: () => context
+                  .read<ChatRepository>()
+                  .setMessagePinned(pinned.id, false),
+              icon: const Icon(Icons.close_rounded,
+                  color: CcColors.textMuted, size: 18),
+              tooltip: 'Unpin',
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// "Unread messages" divider above the first unseen message.
+  Widget _unreadDivider() {
+    return Container(
+      margin: const EdgeInsets.symmetric(vertical: 8),
+      padding:
+          const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+      decoration: BoxDecoration(
+        color: CcColors.deepSea,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(
+          color: CcColors.glassBorder.withValues(alpha: 0.5),
+        ),
+      ),
+      child: Text(
+        'Unread messages',
+        style: GoogleFonts.nunito(
+          fontSize: 11,
+          fontWeight: FontWeight.w800,
+          color: CcColors.aquaCore,
+        ),
+      ),
+    );
   }
 
   Widget _replyPreviewBar() {
@@ -530,15 +919,25 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
           SafeArea(
             child: Column(
               children: [
-                _appBar(group, memberCount),
+                if (_selected.isNotEmpty)
+                  _selectionBar()
+                else if (_searching)
+                  _searchBar()
+                else
+                  _appBar(group, memberCount),
                 Expanded(
                   child: FutureBuilder<List<ChatMessage>>(
                     future: repo.messagesFor(group.id),
                     builder: (context, snapshot) {
                       final messages =
                           snapshot.data ?? const <ChatMessage>[];
-                      WidgetsBinding.instance.addPostFrameCallback(
-                          (_) => _scrollToBottom());
+                      _lastMessages = messages;
+                      if (!_searching &&
+                          !_jumpGuard &&
+                          _selected.isEmpty) {
+                        WidgetsBinding.instance.addPostFrameCallback(
+                            (_) => _scrollToBottom());
+                      }
                       if (messages.isEmpty) {
                         return Center(
                           child: Padding(
@@ -583,48 +982,94 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
                           ),
                         );
                       }
-                      return ListView.builder(
-                        controller: _scroll,
-                        padding:
-                            const EdgeInsets.fromLTRB(12, 8, 12, 12),
-                        itemCount: messages.length,
-                        itemBuilder: (_, i) {
-                          final m = messages[i];
-                          final senderName =
-                              m.direction == MessageDirection.incoming
-                                  ? group.members[m.senderId] ?? 'Someone'
-                                  : null;
-                          return MessageBubble(
-                            message: m,
-                            senderName: senderName,
-                            progress: repo.fileProgress[m.id],
-                            onLongPressStart: (pos) =>
-                                _showActions(m, pos),
-                            onTap: m.direction ==
-                                        MessageDirection.outgoing &&
-                                    m.status == MessageStatus.failed
-                                ? () => _resend(m)
-                                : null,
-                            onSwipeReply: () =>
-                                setState(() => _replyingTo = m),
-                            onReactionTap: (pos) =>
-                                _showActions(m, pos),
-                          );
-                        },
+                      ChatMessage? pinned;
+                      for (final m in messages) {
+                        if (m.pinned) {
+                          pinned = m;
+                          break;
+                        }
+                      }
+                      return Column(
+                        children: [
+                          if (pinned != null) _pinnedBanner(pinned),
+                          Expanded(
+                            child: ListView.builder(
+                              controller: _scroll,
+                              padding: const EdgeInsets.fromLTRB(
+                                  12, 8, 12, 12),
+                              itemCount: messages.length,
+                              itemBuilder: (_, i) {
+                                final m = messages[i];
+                                final senderName = m.direction ==
+                                        MessageDirection.incoming
+                                    ? group.members[m.senderId] ??
+                                        'Someone'
+                                    : null;
+                                final bubble = MessageBubble(
+                                  key: _keyFor(m.id),
+                                  message: m,
+                                  senderName: senderName,
+                                  progress: repo.fileProgress[m.id],
+                                  selecting: _selected.isNotEmpty,
+                                  selected: _selected.contains(m.id),
+                                  onLongPressStart:
+                                      _selected.isNotEmpty
+                                          ? null
+                                          : (pos) =>
+                                              _showActions(m, pos),
+                                  onTap: _selected.isNotEmpty
+                                      ? () => _toggleSelected(m)
+                                      : m.direction ==
+                                                  MessageDirection
+                                                      .outgoing &&
+                                              m.status ==
+                                                  MessageStatus.failed
+                                          ? () => _resend(m)
+                                          : null,
+                                  onSwipeReply: _selected.isNotEmpty
+                                      ? null
+                                      : () => setState(
+                                          () => _replyingTo = m),
+                                  onReactionTap: (pos) =>
+                                      _showActions(m, pos),
+                                  onQuoteTap: m.replyToId == null
+                                      ? null
+                                      : () => _jumpToMessage(
+                                          m.replyToId!),
+                                );
+                                if (m.id == _firstUnreadId) {
+                                  return Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      _unreadDivider(),
+                                      bubble,
+                                    ],
+                                  );
+                                }
+                                return bubble;
+                              },
+                            ),
+                          ),
+                        ],
                       );
                     },
                   ),
                 ),
-                if (_replyingTo != null) _replyPreviewBar(),
-                if (restricted) _restrictedNotice(),
-                GlassInputBar(
-                  controller: _controller,
-                  onSend: _send,
-                  isSending: _sending,
-                  enabled: !restricted,
-                  onAttachImage: () => _pickAndSendFile(FileType.image),
-                  onAttachFile: () => _pickAndSendFile(FileType.any),
-                ),
+                if (_replyingTo != null && _selected.isEmpty)
+                  _replyPreviewBar(),
+                if (restricted && _selected.isEmpty)
+                  _restrictedNotice(),
+                if (_selected.isEmpty)
+                  GlassInputBar(
+                    controller: _controller,
+                    onSend: _send,
+                    isSending: _sending,
+                    enabled: !restricted,
+                    onAttachImage: () =>
+                        _pickAndSendFile(FileType.image),
+                    onAttachFile: () =>
+                        _pickAndSendFile(FileType.any),
+                  ),
               ],
             ),
           ),
@@ -873,6 +1318,16 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
                 ],
               ),
             ),
+          ),
+          IconButton(
+            onPressed: () => setState(() {
+              _searching = true;
+              _searchQuery = '';
+              _searchIndex = 0;
+            }),
+            icon: const Icon(Icons.search_rounded,
+                color: CcColors.textPrimary),
+            tooltip: 'Search in chat',
           ),
         ],
       ),

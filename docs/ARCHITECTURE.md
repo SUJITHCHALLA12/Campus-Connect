@@ -11,6 +11,7 @@
 | 5 | **sqflite local store** | No server ⇒ the database is the message store. Conversations + messages persist across restarts. |
 | 6 | **Plaintext v1, crypto as explicit milestone** | Shipping the transport first, then adding ECDH+AES-GCM. The privacy goal is recorded, not claimed. |
 | 7 | **M2 encryption: static X25519 identity keys + per-conversation AES-GCM (v0.11)** | One long-term identity key pair per install (private key in the platform keystore); HELLO carries the public key; the pairwise conversation key is HKDF-SHA256 over the ECDH secret. Static keys keep the exchange to zero extra round-trips and let the fast file paths encrypt to offline peers; the cost — no forward secrecy, no key authentication — is recorded in the M2 section, not hidden. |
+| 8 | **Chat interaction layer rides the existing packets + one new `read` packet (v0.12)** | WhatsApp-style interactions (reactions, edits, deletes, replies, forwards) already had packets; v0.12 adds only the read receipt to the wire. Everything else — star, pin, archive, mute, mark-unread, multi-select, search, unread divider — is local state (DB schema v6), so it works with any peer build and never touches the protocol. Deletes became tombstones so both sides render the deletion in place. Group read receipts go to the author only and the first one flips the tick (no per-member read state in v1). |
 
 ## Component map
 
@@ -185,6 +186,38 @@ files/voice to 1:1 chats only). DB schema is v4: `messages` gained
 `edited`, `reactions`, `reply_to_id`, `reply_to_text`,
 `reply_to_sender`, `forwarded`.
 
+## Chat interaction layer (v0.12)
+
+The WhatsApp-style interaction pass on top of v0.6's actions:
+
+- **Edit window is now 15 minutes** (was 5). Delete-for-everyone is a
+  **tombstone**: the row stays (`messages.deleted`) and both sides
+  render "This message was deleted"; the chat-list snippet matches.
+- **Read receipts** — new `read` packet (see PROTOCOL.md). Sent when
+  a conversation opens and immediately for messages arriving in the
+  open chat; ticks go sent → delivered → read (blue), and Message
+  info shows Sent / Delivered / Read times (`delivered_at`,
+  `read_at`). In groups the receipt goes to the author only and the
+  first member's receipt flips the author's copy.
+- **Local-only state (no wire frames):** Star (+ a Starred Messages
+  view), Pin one message per conversation (+ pinned banner; tap
+  jumps to it), multi-select (bulk forward / delete / star),
+  in-chat keyword search with match stepping, an Unread-messages
+  divider above the first unseen message, and chat-list swipe /
+  long-press actions (archive, mute, pin chat, mark unread).
+  Tapping a reply quote jumps to the original message.
+- **Reply Privately** in groups opens the author's 1:1 chat with the
+  quote attached (the quote text/sender ride in the reply fields, so
+  it renders on both sides; the quoted id belongs to the group, so
+  jump-to-original only resolves inside the group).
+- **Text formatting** renders `*bold*`, `_italic_`, `~strike~`,
+  `` `code` `` and ```` ```block``` ```` in bubbles, with strict
+  pairing rules so ordinary text (2*3*4, snake_case) is untouched.
+- DB schema is v6: `messages` gained `starred`, `pinned`, `deleted`,
+  `delivered_at`, `read_at`; `conversations`/`groups` gained
+  `archived`, `muted`, `chat_pinned`, `marked_unread`. All additive —
+  existing chats upgrade untouched.
+
 ## Per-chat themes, group owner + group photo (v0.9)
 
 **Per-chat themes.** Each 1:1 chat has its own theme (Ocean, Sunset,
@@ -347,6 +380,11 @@ isolation, v2 framing.
   AES-GCM frames, frame version bump (0x02), key storage in platform
   keystore. Fast-path file bytes sealed with the same keys. See
   "Encryption (M2)" above.
+- **Chat interaction layer (DONE, v0.12):** read receipts, delete
+  tombstones, 15-minute edits, star/pin, multi-select, in-chat
+  search, unread divider, chat-list archive/mute/pin/mark-unread,
+  Reply Privately, text formatting. See "Chat interaction layer"
+  above.
 - **M3 — Group chat:** local group sessions over the same transport.
 - **M4 — Internet relay (optional):** use the retained Supabase project as a
   store-and-forward relay for distant users; BLE stays the nearby path.

@@ -22,6 +22,11 @@ class ChatRepository extends ChangeNotifier {
   late Database _db;
   StreamSubscription<BlePacket>? _bleSub;
   IdentityStore? _identity;
+  BleChatService? _ble;
+
+  /// Message ids a read receipt has already been sent for this
+  /// session, so reopening a chat doesn't re-flood the link.
+  final Set<String> _receiptsSent = {};
 
   List<Conversation> _conversations = [];
   List<Conversation> get conversations => _conversations;
@@ -57,6 +62,7 @@ class ChatRepository extends ChangeNotifier {
 
   void bind(BleChatService ble, IdentityStore identity) {
     _identity = identity;
+    _ble = ble;
     _bleSub?.cancel();
     _bleSub = ble.incoming.listen((packet) async {
       switch (packet.type) {
@@ -65,6 +71,9 @@ class ChatRepository extends ChangeNotifier {
           break;
         case 'ack':
           await markDelivered(packet.id);
+          break;
+        case 'read':
+          await applyRemoteRead(packet);
           break;
         case 'file':
           await saveIncomingFile(packet);
@@ -91,7 +100,8 @@ class ChatRepository extends ChangeNotifier {
   Future<void> _reloadConversations() async {
     final rows = await _db.query(
       'conversations',
-      orderBy: 'last_ts DESC',
+      // Pinned chats float to the top, then most recent first.
+      orderBy: 'chat_pinned DESC, last_ts DESC',
     );
     _conversations = rows.map(Conversation.fromMap).toList();
     notifyListeners();
@@ -100,7 +110,7 @@ class ChatRepository extends ChangeNotifier {
   Future<void> _reloadGroups() async {
     final rows = await _db.query(
       'groups',
-      orderBy: 'last_ts DESC',
+      orderBy: 'chat_pinned DESC, last_ts DESC',
     );
     _groups = rows.map(Group.fromMap).toList();
     notifyListeners();
@@ -241,6 +251,10 @@ class ChatRepository extends ChangeNotifier {
       ts: message.ts,
       unreadDelta: openConversationId == groupId ? 0 : 1,
     );
+    // The group is on screen — receipt this message at once.
+    if (openConversationId == groupId) {
+      await sendGroupReadReceipts(groupId);
+    }
   }
 
   /// Stores an outgoing group file message as `sending`. The group
@@ -279,15 +293,17 @@ class ChatRepository extends ChangeNotifier {
   }
 
   /// Marks a group as read and records it as the open conversation.
+  /// Opening a group also sends read receipts to message authors.
   Future<void> markGroupOpen(String groupId) async {
     openConversationId = groupId;
     await _db.update(
       'groups',
-      {'unread': 0},
+      {'unread': 0, 'marked_unread': 0},
       where: 'group_id = ?',
       whereArgs: [groupId],
     );
     await _reloadGroups();
+    await sendGroupReadReceipts(groupId);
   }
 
   // ─── Group permissions: owner + Everyone / Only-owner ───
@@ -379,8 +395,19 @@ class ChatRepository extends ChangeNotifier {
     return ChatMessage.fromMap(rows.first);
   }
 
+  /// Replaces the cached copy of a message with its fresh DB state,
+  /// so open chat screens see edits / reactions / stars at once.
+  Future<void> _syncCache(String id) async {
+    final message = await messageById(id);
+    if (message == null) return;
+    final list = _messageCache[message.conversationId];
+    if (list == null) return;
+    final i = list.indexWhere((m) => m.id == id);
+    if (i != -1) list[i] = message;
+  }
+
   /// Edits the text of a message this phone authored. The caller
-  /// enforces the 5-minute window; the receiver enforces authorship.
+  /// enforces the 15-minute window; the receiver enforces authorship.
   Future<void> updateMessageText(String id, String newText) async {
     await _db.update(
       'messages',
@@ -388,6 +415,7 @@ class ChatRepository extends ChangeNotifier {
       where: 'id = ?',
       whereArgs: [id],
     );
+    await _syncCache(id);
     final message = await messageById(id);
     if (message != null) {
       await _refreshSnippet(message.conversationId);
@@ -399,6 +427,27 @@ class ChatRepository extends ChangeNotifier {
   Future<void> deleteMessageLocal(String id) async {
     final message = await messageById(id);
     await _db.delete('messages', where: 'id = ?', whereArgs: [id]);
+    if (message != null) {
+      _messageCache[message.conversationId]
+          ?.removeWhere((m) => m.id == id);
+      await _refreshSnippet(message.conversationId);
+    }
+    notifyListeners();
+  }
+
+  /// Marks a message deleted-for-everyone on THIS phone: the row
+  /// stays as a tombstone so the chat renders "This message was
+  /// deleted" in place. Used by the author (after sending the delete
+  /// packet) and by receivers via [applyRemoteDelete].
+  Future<void> tombstoneMessage(String id) async {
+    await _db.update(
+      'messages',
+      {'deleted': 1},
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+    await _syncCache(id);
+    final message = await messageById(id);
     if (message != null) {
       await _refreshSnippet(message.conversationId);
     }
@@ -425,16 +474,15 @@ class ChatRepository extends ChangeNotifier {
   }
 
   /// Applies an incoming delete-for-everyone: only the original
-  /// author may delete.
+  /// author may delete. The message becomes a tombstone (both sides
+  /// render "This message was deleted"), it is not removed.
   Future<void> applyRemoteDelete(BlePacket packet) async {
     final deleteId = packet.deleteId;
     if (deleteId == null) return;
     final message = await messageById(deleteId);
     if (message == null) return;
     if (message.senderId != packet.from) return; // not the author
-    await _db.delete('messages', where: 'id = ?', whereArgs: [deleteId]);
-    await _refreshSnippet(message.conversationId);
-    notifyListeners();
+    await tombstoneMessage(deleteId);
   }
 
   /// Toggles [senderId]'s reaction on a message: same emoji again
@@ -455,7 +503,209 @@ class ChatRepository extends ChangeNotifier {
       where: 'id = ?',
       whereArgs: [messageId],
     );
+    await _syncCache(messageId);
     notifyListeners();
+  }
+
+  // ─── Star / pin (local-only) ──────────────────────────────
+
+  /// Stars or unstars a message on this phone only.
+  Future<void> toggleStar(String id) async {
+    final message = await messageById(id);
+    if (message == null) return;
+    await _db.update(
+      'messages',
+      {'starred': message.starred ? 0 : 1},
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+    await _syncCache(id);
+    notifyListeners();
+  }
+
+  /// Pins or unpins a message in its conversation (local-only).
+  /// Pinning one message unpins any other in the same conversation —
+  /// the pinned banner shows a single message.
+  Future<void> setMessagePinned(String id, bool pinned) async {
+    final message = await messageById(id);
+    if (message == null) return;
+    if (pinned) {
+      await _db.update(
+        'messages',
+        {'pinned': 0},
+        where: 'conversation_id = ? AND pinned = 1',
+        whereArgs: [message.conversationId],
+      );
+      final list = _messageCache[message.conversationId];
+      if (list != null) {
+        for (var i = 0; i < list.length; i++) {
+          if (list[i].pinned) {
+            list[i] = list[i].copyWith(pinned: false);
+          }
+        }
+      }
+    }
+    await _db.update(
+      'messages',
+      {'pinned': pinned ? 1 : 0},
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+    await _syncCache(id);
+    notifyListeners();
+  }
+
+  /// Every starred message across all conversations, newest first —
+  /// feeds the Starred Messages view.
+  Future<List<ChatMessage>> starredMessages() async {
+    final rows = await _db.query(
+      'messages',
+      where: 'starred = 1 AND deleted = 0',
+      orderBy: 'ts DESC',
+    );
+    return rows.map(ChatMessage.fromMap).toList();
+  }
+
+  /// Keyword search inside one conversation (oldest first, matching
+  /// the chat's scroll order).
+  Future<List<ChatMessage>> searchMessages(
+      String conversationId, String query) async {
+    final rows = await _db.query(
+      'messages',
+      where: 'conversation_id = ? AND text LIKE ?',
+      whereArgs: [conversationId, '%$query%'],
+      orderBy: 'ts ASC',
+    );
+    return rows.map(ChatMessage.fromMap).toList();
+  }
+
+  // ─── Read receipts ────────────────────────────────────────
+
+  /// Applies an incoming read receipt: flips my outgoing message to
+  /// read and stamps when. In groups the first member's receipt
+  /// flips it (per-member read state is not tracked in v1).
+  Future<void> applyRemoteRead(BlePacket packet) async {
+    final readId = packet.readId;
+    if (readId == null) return;
+    final message = await messageById(readId);
+    if (message == null) return;
+    if (message.direction != MessageDirection.outgoing) return;
+    if (message.status == MessageStatus.read) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await _db.update(
+      'messages',
+      {'status': MessageStatus.read.index, 'read_at': now},
+      where: 'id = ?',
+      whereArgs: [readId],
+    );
+    await _syncCache(readId);
+    notifyListeners();
+  }
+
+  /// Sends read receipts for the incoming messages of a 1:1
+  /// conversation (to the peer) — called when the chat is opened
+  /// and when a message arrives in the open chat.
+  Future<void> sendReadReceipts(String peerUserId) async {
+    final ble = _ble;
+    final identity = _identity;
+    if (ble == null || identity == null) return;
+    final rows = await _db.query(
+      'messages',
+      where: 'conversation_id = ? AND direction = ? AND deleted = 0',
+      whereArgs: [peerUserId, MessageDirection.incoming.index],
+      orderBy: 'ts DESC',
+      limit: 100,
+    );
+    for (final row in rows) {
+      final id = row['id'] as String;
+      if (!_receiptsSent.add(id)) continue;
+      unawaited(ble.sendTo(
+        peerUserId,
+        BlePacket.readReceipt(
+          from: identity.userId,
+          name: identity.displayName,
+          readId: id,
+        ),
+      ));
+    }
+  }
+
+  /// Group variant: a receipt goes to each incoming message's
+  /// author (not the whole group).
+  Future<void> sendGroupReadReceipts(String groupId) async {
+    final ble = _ble;
+    final identity = _identity;
+    if (ble == null || identity == null) return;
+    final rows = await _db.query(
+      'messages',
+      where: 'conversation_id = ? AND direction = ? AND deleted = 0',
+      whereArgs: [groupId, MessageDirection.incoming.index],
+      orderBy: 'ts DESC',
+      limit: 100,
+    );
+    for (final row in rows) {
+      final id = row['id'] as String;
+      if (!_receiptsSent.add(id)) continue;
+      unawaited(ble.sendTo(
+        row['sender_id'] as String,
+        BlePacket.readReceipt(
+          from: identity.userId,
+          name: identity.displayName,
+          readId: id,
+          groupId: groupId,
+        ),
+      ));
+    }
+  }
+
+  // ─── Chat-list state: archive / mute / pin / mark unread ──
+
+  Future<void> setConversationState(
+    String peerUserId, {
+    bool? archived,
+    bool? muted,
+    bool? pinned,
+    bool? markedUnread,
+  }) async {
+    final values = <String, Object?>{};
+    if (archived != null) values['archived'] = archived ? 1 : 0;
+    if (muted != null) values['muted'] = muted ? 1 : 0;
+    if (pinned != null) values['chat_pinned'] = pinned ? 1 : 0;
+    if (markedUnread != null) {
+      values['marked_unread'] = markedUnread ? 1 : 0;
+    }
+    if (values.isEmpty) return;
+    await _db.update(
+      'conversations',
+      values,
+      where: 'peer_user_id = ?',
+      whereArgs: [peerUserId],
+    );
+    await _reloadConversations();
+  }
+
+  Future<void> setGroupState(
+    String groupId, {
+    bool? archived,
+    bool? muted,
+    bool? pinned,
+    bool? markedUnread,
+  }) async {
+    final values = <String, Object?>{};
+    if (archived != null) values['archived'] = archived ? 1 : 0;
+    if (muted != null) values['muted'] = muted ? 1 : 0;
+    if (pinned != null) values['chat_pinned'] = pinned ? 1 : 0;
+    if (markedUnread != null) {
+      values['marked_unread'] = markedUnread ? 1 : 0;
+    }
+    if (values.isEmpty) return;
+    await _db.update(
+      'groups',
+      values,
+      where: 'group_id = ?',
+      whereArgs: [groupId],
+    );
+    await _reloadGroups();
   }
 
   /// Applies an incoming reaction.
@@ -501,6 +751,7 @@ class ChatRepository extends ChangeNotifier {
   }
 
   String _snippetFor(ChatMessage m) {
+    if (m.deleted) return '🚫 This message was deleted';
     switch (m.kind) {
       case MessageKind.voice:
         return '🎤 Voice message';
@@ -623,6 +874,10 @@ class ChatRepository extends ChangeNotifier {
       ts: message.ts,
       unreadDelta: openConversationId == packet.from ? 0 : 1,
     );
+    // The chat is on screen — receipt this message at once.
+    if (openConversationId == packet.from) {
+      await sendReadReceipts(packet.from);
+    }
   }
 
   /// Stores an outgoing file message as `sending`. The chat screen
@@ -779,17 +1034,28 @@ class ChatRepository extends ChangeNotifier {
   }
 
   Future<void> markDelivered(String packetId) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
     await _db.update(
       'messages',
-      {'status': MessageStatus.delivered.index},
-      where: 'id = ? AND direction = ?',
-      whereArgs: [packetId, MessageDirection.outgoing.index],
+      {
+        'status': MessageStatus.delivered.index,
+        'delivered_at': now,
+      },
+      // Never downgrade a message that is already read.
+      where: 'id = ? AND direction = ? AND status != ?',
+      whereArgs: [
+        packetId,
+        MessageDirection.outgoing.index,
+        MessageStatus.read.index,
+      ],
     );
     for (final entry in _messageCache.entries) {
       final i = entry.value.indexWhere((m) => m.id == packetId);
-      if (i != -1) {
-        entry.value[i] =
-            entry.value[i].copyWith(status: MessageStatus.delivered);
+      if (i != -1 && entry.value[i].status != MessageStatus.read) {
+        entry.value[i] = entry.value[i].copyWith(
+          status: MessageStatus.delivered,
+          deliveredAt: now,
+        );
       }
     }
     clearFileProgress(packetId);
@@ -815,15 +1081,17 @@ class ChatRepository extends ChangeNotifier {
   }
 
   /// Marks a conversation as read and records it as the open one.
+  /// Opening a chat also sends read receipts for its messages.
   Future<void> markOpen(String peerUserId) async {
     openConversationId = peerUserId;
     await _db.update(
       'conversations',
-      {'unread': 0},
+      {'unread': 0, 'marked_unread': 0},
       where: 'peer_user_id = ?',
       whereArgs: [peerUserId],
     );
     await _reloadConversations();
+    await sendReadReceipts(peerUserId);
   }
 
   void clearOpen() {

@@ -10,6 +10,7 @@ enum MessageStatus {
   sent, // written to the peer's GATT characteristic
   delivered, // peer acknowledged
   failed, // no link / write error
+  read, // peer opened the conversation (read receipt received)
 }
 
 /// Text messages carry [text]; file messages carry the file metadata and
@@ -46,6 +47,23 @@ class ChatMessage {
   /// True when this message was forwarded from another chat.
   final bool forwarded;
 
+  /// Local-only: the user starred this message (Starred view).
+  final bool starred;
+
+  /// Local-only: this message is pinned in its conversation (at most
+  /// one pinned message per conversation; shown in the pinned banner).
+  final bool pinned;
+
+  /// Tombstone: the author deleted this message for everyone. The row
+  /// stays so both sides render "This message was deleted".
+  final bool deleted;
+
+  /// When the peer's ack arrived (outgoing messages), epoch millis.
+  final int? deliveredAt;
+
+  /// When the peer's read receipt arrived (outgoing), epoch millis.
+  final int? readAt;
+
   ChatMessage({
     required this.id,
     required this.conversationId,
@@ -65,11 +83,25 @@ class ChatMessage {
     this.replyToText,
     this.replyToSender,
     this.forwarded = false,
+    this.starred = false,
+    this.pinned = false,
+    this.deleted = false,
+    this.deliveredAt,
+    this.readAt,
   });
 
   /// Copies the message, replacing only the given fields. Used when a
-  /// status flips (sent → delivered / failed) so file metadata survives.
-  ChatMessage copyWith({MessageStatus? status}) => ChatMessage(
+  /// status flips (sent → delivered / read / failed) so file metadata
+  /// survives.
+  ChatMessage copyWith({
+    MessageStatus? status,
+    bool? starred,
+    bool? pinned,
+    bool? deleted,
+    int? deliveredAt,
+    int? readAt,
+  }) =>
+      ChatMessage(
         id: id,
         conversationId: conversationId,
         senderId: senderId,
@@ -88,6 +120,11 @@ class ChatMessage {
         replyToText: replyToText,
         replyToSender: replyToSender,
         forwarded: forwarded,
+        starred: starred ?? this.starred,
+        pinned: pinned ?? this.pinned,
+        deleted: deleted ?? this.deleted,
+        deliveredAt: deliveredAt ?? this.deliveredAt,
+        readAt: readAt ?? this.readAt,
       );
 
   Map<String, Object?> toMap() => {
@@ -109,6 +146,11 @@ class ChatMessage {
         'reply_to_text': replyToText,
         'reply_to_sender': replyToSender,
         'forwarded': forwarded ? 1 : 0,
+        'starred': starred ? 1 : 0,
+        'pinned': pinned ? 1 : 0,
+        'deleted': deleted ? 1 : 0,
+        'delivered_at': deliveredAt,
+        'read_at': readAt,
       };
 
   factory ChatMessage.fromMap(Map<String, Object?> m) {
@@ -136,6 +178,11 @@ class ChatMessage {
       replyToText: m['reply_to_text'] as String?,
       replyToSender: m['reply_to_sender'] as String?,
       forwarded: ((m['forwarded'] as num?)?.toInt() ?? 0) == 1,
+      starred: ((m['starred'] as num?)?.toInt() ?? 0) == 1,
+      pinned: ((m['pinned'] as num?)?.toInt() ?? 0) == 1,
+      deleted: ((m['deleted'] as num?)?.toInt() ?? 0) == 1,
+      deliveredAt: (m['delivered_at'] as num?)?.toInt(),
+      readAt: (m['read_at'] as num?)?.toInt(),
     );
   }
 }
@@ -163,6 +210,13 @@ class Group {
   final GroupPermissions permissions;
   final String? photoPath;
 
+  /// Chat-list state (local-only): archived out of the main lists,
+  /// muted badge, pinned to the top, manually marked unread.
+  final bool archived;
+  final bool muted;
+  final bool pinned;
+  final bool markedUnread;
+
   Group({
     required this.id,
     required this.name,
@@ -173,6 +227,10 @@ class Group {
     this.ownerId,
     this.permissions = const GroupPermissions(),
     this.photoPath,
+    this.archived = false,
+    this.muted = false,
+    this.pinned = false,
+    this.markedUnread = false,
   });
 
   Map<String, Object?> toMap() => {
@@ -187,6 +245,10 @@ class Group {
         'perm_edit': permissions.editInfoOnlyOwner ? 1 : 0,
         'perm_add': permissions.addMembersOnlyOwner ? 1 : 0,
         'photo_path': photoPath,
+        'archived': archived ? 1 : 0,
+        'muted': muted ? 1 : 0,
+        'chat_pinned': pinned ? 1 : 0,
+        'marked_unread': markedUnread ? 1 : 0,
       };
 
   factory Group.fromMap(Map<String, Object?> m) {
@@ -211,6 +273,10 @@ class Group {
             ((m['perm_add'] as num?)?.toInt() ?? 0) == 1,
       ),
       photoPath: m['photo_path'] as String?,
+      archived: ((m['archived'] as num?)?.toInt() ?? 0) == 1,
+      muted: ((m['muted'] as num?)?.toInt() ?? 0) == 1,
+      pinned: ((m['chat_pinned'] as num?)?.toInt() ?? 0) == 1,
+      markedUnread: ((m['marked_unread'] as num?)?.toInt() ?? 0) == 1,
     );
   }
 
@@ -219,11 +285,19 @@ class Group {
   List<String> get memberNames => members.values.toList();
 }
 
-class Conversation {  final String peerUserId;
+class Conversation {
+  final String peerUserId;
   final String peerName;
   final String? lastMessage;
   final int lastTs;
   final int unread;
+
+  /// Chat-list state (local-only): archived out of the main lists,
+  /// muted badge, pinned to the top, manually marked unread.
+  final bool archived;
+  final bool muted;
+  final bool pinned;
+  final bool markedUnread;
 
   Conversation({
     required this.peerUserId,
@@ -231,6 +305,10 @@ class Conversation {  final String peerUserId;
     this.lastMessage,
     required this.lastTs,
     required this.unread,
+    this.archived = false,
+    this.muted = false,
+    this.pinned = false,
+    this.markedUnread = false,
   });
 
   factory Conversation.fromMap(Map<String, Object?> m) => Conversation(
@@ -239,5 +317,9 @@ class Conversation {  final String peerUserId;
         lastMessage: m['last_message'] as String?,
         lastTs: (m['last_ts'] as num).toInt(),
         unread: (m['unread'] as num).toInt(),
+        archived: ((m['archived'] as num?)?.toInt() ?? 0) == 1,
+        muted: ((m['muted'] as num?)?.toInt() ?? 0) == 1,
+        pinned: ((m['chat_pinned'] as num?)?.toInt() ?? 0) == 1,
+        markedUnread: ((m['marked_unread'] as num?)?.toInt() ?? 0) == 1,
       );
 }

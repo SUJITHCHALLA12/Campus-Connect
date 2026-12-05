@@ -8,7 +8,7 @@ class AppDatabase {
     final dir = await getDatabasesPath();
     return openDatabase(
       p.join(dir, 'campus_connect.db'),
-      version: 5,
+      version: 6,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE conversations(
@@ -16,7 +16,11 @@ class AppDatabase {
             peer_name TEXT NOT NULL,
             last_message TEXT,
             last_ts INTEGER NOT NULL DEFAULT 0,
-            unread INTEGER NOT NULL DEFAULT 0
+            unread INTEGER NOT NULL DEFAULT 0,
+            archived INTEGER NOT NULL DEFAULT 0,
+            muted INTEGER NOT NULL DEFAULT 0,
+            chat_pinned INTEGER NOT NULL DEFAULT 0,
+            marked_unread INTEGER NOT NULL DEFAULT 0
           )
         ''');
         await db.execute('''
@@ -39,6 +43,11 @@ class AppDatabase {
             reply_to_text TEXT,
             reply_to_sender TEXT,
             forwarded INTEGER NOT NULL DEFAULT 0,
+            starred INTEGER NOT NULL DEFAULT 0,
+            pinned INTEGER NOT NULL DEFAULT 0,
+            deleted INTEGER NOT NULL DEFAULT 0,
+            delivered_at INTEGER,
+            read_at INTEGER,
             FOREIGN KEY(conversation_id) REFERENCES conversations(peer_user_id)
           )
         ''');
@@ -56,7 +65,11 @@ class AppDatabase {
             perm_send INTEGER NOT NULL DEFAULT 0,
             perm_edit INTEGER NOT NULL DEFAULT 0,
             perm_add INTEGER NOT NULL DEFAULT 0,
-            photo_path TEXT
+            photo_path TEXT,
+            archived INTEGER NOT NULL DEFAULT 0,
+            muted INTEGER NOT NULL DEFAULT 0,
+            chat_pinned INTEGER NOT NULL DEFAULT 0,
+            marked_unread INTEGER NOT NULL DEFAULT 0
           )
         ''');
       },
@@ -111,6 +124,33 @@ class AppDatabase {
           await db.execute(
               'ALTER TABLE groups ADD COLUMN perm_add INTEGER NOT NULL DEFAULT 0');
           await db.execute('ALTER TABLE groups ADD COLUMN photo_path TEXT');
+        }
+        if (oldVersion < 6) {
+          // v6: chat interaction layer — star / pin / tombstone on
+          // messages, delivered/read timestamps, and chat-list state
+          // (archive / mute / pin chat / mark unread) on conversations
+          // and groups. All additive with defaults, so every existing
+          // chat and message survives the upgrade untouched.
+          await db.execute(
+              'ALTER TABLE messages ADD COLUMN starred INTEGER NOT NULL DEFAULT 0');
+          await db.execute(
+              'ALTER TABLE messages ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0');
+          await db.execute(
+              'ALTER TABLE messages ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0');
+          await db
+              .execute('ALTER TABLE messages ADD COLUMN delivered_at INTEGER');
+          await db
+              .execute('ALTER TABLE messages ADD COLUMN read_at INTEGER');
+          for (final table in ['conversations', 'groups']) {
+            await db.execute(
+                'ALTER TABLE $table ADD COLUMN archived INTEGER NOT NULL DEFAULT 0');
+            await db.execute(
+                'ALTER TABLE $table ADD COLUMN muted INTEGER NOT NULL DEFAULT 0');
+            await db.execute(
+                'ALTER TABLE $table ADD COLUMN chat_pinned INTEGER NOT NULL DEFAULT 0');
+            await db.execute(
+                'ALTER TABLE $table ADD COLUMN marked_unread INTEGER NOT NULL DEFAULT 0');
+          }
         }
       },
     );

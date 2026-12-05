@@ -8,6 +8,7 @@ import '../../ble/file_transfer.dart';
 import '../../core/theme/cc_colors.dart';
 import '../../core/theme/cc_glass.dart';
 import '../../data/models.dart';
+import 'formatted_text.dart';
 
 /// Chat message bubble: frosted incoming, gradient outgoing, with
 /// timestamp + delivery ticks tucked in the corner.
@@ -46,6 +47,14 @@ class MessageBubble extends StatefulWidget {
   /// reactions pill.
   final ValueChanged<Offset>? onReactionTap;
 
+  /// Tapping the quote block → jump to the quoted message.
+  final VoidCallback? onQuoteTap;
+
+  /// Multi-select mode: when true a checkbox is shown and the bubble
+  /// highlights while [selected]. Taps are routed by the screen.
+  final bool selecting;
+  final bool selected;
+
   /// Per-chat theme overrides for this chat's own bubbles (1:1 chats).
   /// Null keeps the default Ocean gradient. Group chats pass nothing.
   final LinearGradient? outgoingGradient;
@@ -60,6 +69,9 @@ class MessageBubble extends StatefulWidget {
     this.onTap,
     this.onSwipeReply,
     this.onReactionTap,
+    this.onQuoteTap,
+    this.selecting = false,
+    this.selected = false,
     this.outgoingGradient,
     this.outgoingBorderColor,
   });
@@ -76,7 +88,7 @@ class _MessageBubbleState extends State<MessageBubble> {
     final message = widget.message;
     final outgoing = message.direction == MessageDirection.outgoing;
     final dragOpacity = (_dragDx.abs() / 50).clamp(0.0, 1.0);
-    return Align(
+    final aligned = Align(
       alignment: outgoing ? Alignment.centerRight : Alignment.centerLeft,
       child: GestureDetector(
         onTap: widget.onTap,
@@ -140,7 +152,7 @@ class _MessageBubbleState extends State<MessageBubble> {
                               ),
                             ),
                           ),
-                        if (message.forwarded)
+                        if (message.forwarded && !message.deleted)
                           Align(
                             alignment: Alignment.centerLeft,
                             child: Padding(
@@ -157,16 +169,19 @@ class _MessageBubbleState extends State<MessageBubble> {
                               ),
                             ),
                           ),
-                        if (message.replyToText != null)
+                        if (message.replyToText != null &&
+                            !message.deleted)
                           _quoteBlock(message),
-                        if (message.kind == MessageKind.voice)
+                        if (message.deleted)
+                          _tombstone()
+                        else if (message.kind == MessageKind.voice)
                           _VoiceBubble(message: message)
                         else if (message.kind == MessageKind.file)
                           _fileContent(outgoing)
                         else
-                          Text(
-                            message.text,
-                            style: GoogleFonts.dmSans(
+                          FormattedText(
+                            text: message.text,
+                            baseStyle: GoogleFonts.dmSans(
                               color: CcColors.textPrimary,
                               fontSize: 15,
                             ),
@@ -175,7 +190,7 @@ class _MessageBubbleState extends State<MessageBubble> {
                         Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            if (message.edited)
+                            if (message.edited && !message.deleted)
                               Padding(
                                 padding:
                                     const EdgeInsets.only(right: 4),
@@ -189,6 +204,28 @@ class _MessageBubbleState extends State<MessageBubble> {
                                   ),
                                 ),
                               ),
+                            if (message.pinned)
+                              Padding(
+                                padding:
+                                    const EdgeInsets.only(right: 3),
+                                child: Icon(
+                                  Icons.push_pin_rounded,
+                                  size: 10,
+                                  color: CcColors.textPrimary
+                                      .withValues(alpha: 0.65),
+                                ),
+                              ),
+                            if (message.starred)
+                              Padding(
+                                padding:
+                                    const EdgeInsets.only(right: 3),
+                                child: Icon(
+                                  Icons.star_rounded,
+                                  size: 11,
+                                  color: CcColors.textPrimary
+                                      .withValues(alpha: 0.65),
+                                ),
+                              ),
                             Text(
                               _formatTime(message.ts),
                               style: GoogleFonts.dmSans(
@@ -197,11 +234,13 @@ class _MessageBubbleState extends State<MessageBubble> {
                                     .withValues(alpha: 0.65),
                               ),
                             ),
-                            if (outgoing) ...[
+                            if (outgoing && !message.deleted) ...[
                               const SizedBox(width: 4),
                               Icon(
                                 message.status ==
-                                        MessageStatus.delivered
+                                            MessageStatus.delivered ||
+                                        message.status ==
+                                            MessageStatus.read
                                     ? Icons.done_all
                                     : message.status ==
                                             MessageStatus.failed
@@ -212,10 +251,13 @@ class _MessageBubbleState extends State<MessageBubble> {
                                         MessageStatus.failed
                                     ? CcColors.errorRed
                                     : message.status ==
-                                            MessageStatus.delivered
-                                        ? CcColors.aquaCyan
-                                        : CcColors.textPrimary
-                                            .withValues(alpha: 0.65),
+                                            MessageStatus.read
+                                        ? const Color(0xFF53BDEB)
+                                        : message.status ==
+                                                MessageStatus.delivered
+                                            ? CcColors.aquaCyan
+                                            : CcColors.textPrimary
+                                                .withValues(alpha: 0.65),
                               ),
                             ],
                           ],
@@ -244,17 +286,80 @@ class _MessageBubbleState extends State<MessageBubble> {
                     ),
                 ],
               ),
-              if (message.reactions.isNotEmpty)
+              if (message.reactions.isNotEmpty && !message.deleted)
                 _reactionsRow(message),
             ],
           ),
         ),
       ),
     );
+    if (!widget.selecting) return aligned;
+    // Multi-select mode: full-width highlight row + checkbox; taps are
+    // routed by the screen (they toggle selection).
+    return Container(
+      color: widget.selected
+          ? CcColors.aquaCore.withValues(alpha: 0.14)
+          : Colors.transparent,
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(top: 16, left: 2),
+            child: Container(
+              width: 22,
+              height: 22,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: widget.selected
+                    ? CcColors.aquaCore
+                    : Colors.transparent,
+                border: Border.all(
+                  color: widget.selected
+                      ? CcColors.aquaCore
+                      : CcColors.textMuted,
+                  width: 1.6,
+                ),
+              ),
+              child: widget.selected
+                  ? const Icon(Icons.check_rounded,
+                      size: 14, color: Colors.white)
+                  : null,
+            ),
+          ),
+          Expanded(child: aligned),
+        ],
+      ),
+    );
+  }
+
+  /// Deleted-for-everyone tombstone, rendered in place of the content
+  /// on both sides.
+  Widget _tombstone() {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Icon(
+          Icons.block_rounded,
+          size: 16,
+          color: CcColors.textPrimary.withValues(alpha: 0.55),
+        ),
+        const SizedBox(width: 6),
+        Text(
+          'This message was deleted',
+          style: GoogleFonts.dmSans(
+            fontSize: 14,
+            fontStyle: FontStyle.italic,
+            color: CcColors.textPrimary.withValues(alpha: 0.55),
+          ),
+        ),
+      ],
+    );
   }
 
   Widget _quoteBlock(ChatMessage message) {
-    return Container(
+    return GestureDetector(
+      onTap: widget.onQuoteTap,
+      child: Container(
       margin: const EdgeInsets.only(bottom: 6),
       padding:
           const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
@@ -287,6 +392,7 @@ class _MessageBubbleState extends State<MessageBubble> {
             ),
           ),
         ],
+      ),
       ),
     );
   }

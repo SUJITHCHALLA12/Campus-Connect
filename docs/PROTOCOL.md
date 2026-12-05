@@ -135,13 +135,27 @@ Only the group owner (the creator, `owner`) can change permissions.
 Groups created before v0.9 have no owner and are never restricted.
 
 // edit — replaces the text of a message the sender authored
+// (senders offer edit only within 15 minutes of sending; receivers
+// enforce authorship, not the window)
 {"t":"edit","id":"<uuid>","from":"<userId>","name":"<display>","ts":123,"text":"fixed","editId":"<edited msg uuid>","gid":"<group uuid, if group>"}
 
-// delete — deletes a message the sender authored everywhere
+// delete — deletes a message the sender authored everywhere.
+// Receivers (and the sender) keep a TOMBSTONE: the row stays and
+// renders "This message was deleted" (v0.12+; pre-v0.12 receivers
+// removed the row outright — same packet, older rendering).
 {"t":"delete","id":"<uuid>","from":"<userId>","name":"<display>","ts":123,"deleteId":"<deleted msg uuid>","gid":"<group uuid, if group>"}
 
 // react — a reaction (same emoji again removes it)
 {"t":"react","id":"<uuid>","from":"<userId>","name":"<display>","ts":123,"reactId":"<msg uuid>","reactEmoji":"❤️","gid":"<group uuid, if group>"}
+
+// read — read receipt (v0.12+). Sent by the recipient when a
+// conversation is opened, and immediately for messages that arrive
+// in the open conversation. The sender flips the message to "read"
+// (blue double tick) and stamps the time for Message info. In
+// groups the receipt goes to the message's author only (gid set);
+// the first member's receipt flips the author's copy — per-member
+// read state is not tracked. Read packets are never acked.
+{"t":"read","id":"<uuid>","from":"<userId>","name":"<display>","ts":123,"readId":"<read msg uuid>","gid":"<group uuid, if group>"}
 
 // msg / groupMsg may also carry a reply quote and/or the forwarded flag
 {"t":"msg","id":"<uuid>","from":"<userId>","name":"<display>","ts":123,"text":"got it","replyTo":"<quoted msg uuid>","replyText":"<quoted text>","replyName":"<quoted sender>","fwd":true}
@@ -307,3 +321,19 @@ authentication yet).
 16. Tamper: nothing to do by hand — covered by unit tests
     (`test/m2_crypto_test.dart`: key agreement, tamper rejection,
     file cipher, v2 framing).
+17. Read receipts (v0.12): A sends a message; B opens the chat →
+    A's ticks turn blue (read) and Message info shows Delivered and
+    Read times. A message arriving while B has the chat open is
+    receipted at once.
+18. Tombstone (v0.12): A deletes a message for everyone → both
+    phones show "This message was deleted" in place; the chat-list
+    snippet shows the same when it was the latest message.
+19. Interaction layer (v0.12, visual pass): swipe a bubble to reply;
+    tap a quote to jump to the original; star a message and find it
+    under Starred; pin one and tap the banner to jump; search in
+    chat and step through matches; select several messages and
+    forward/delete them together; the Unread divider sits above the
+    first unseen message; *bold* / _italic_ / ~strike~ / `code`
+    render formatted; archive a chat from the list (swipe or
+    long-press) and find it under Archived; Reply Privately from a
+    group message opens the author's 1:1 chat with the quote set.

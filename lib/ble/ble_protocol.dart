@@ -90,11 +90,15 @@ abstract final class BleProtocol {
 ///             receivers apply it only when the sender IS the owner)
 ///   * edit — replaces the text of a message the sender authored
 ///             (carries the edited message's id; only the author may
-///             edit, and only within 5 minutes of sending)
+///             edit, and only within 15 minutes of sending)
 ///   * delete — deletes a message the sender authored everywhere
-///             (carries the deleted message's id)
+///             (carries the deleted message's id; receivers render a
+///             tombstone, "This message was deleted")
 ///   * react — a reaction to a message (carries the message id + emoji;
 ///             sending the same emoji again removes the reaction)
+///   * read — read receipt (carries the read message's id; sent by the
+///             recipient when a conversation is opened or a message
+///             arrives in the open conversation; never acked itself)
 class BlePacket {
   final String type;
   final String id;
@@ -120,6 +124,9 @@ class BlePacket {
   final String? deleteId;
   final String? reactId;
   final String? reactEmoji;
+
+  /// The message id a `read` packet receipts.
+  final String? readId;
   final String? replyToId;
   final String? replyToText;
   final String? replyToSender;
@@ -154,6 +161,7 @@ class BlePacket {
     this.deleteId,
     this.reactId,
     this.reactEmoji,
+    this.readId,
     this.replyToId,
     this.replyToText,
     this.replyToSender,
@@ -420,6 +428,25 @@ class BlePacket {
         groupId: groupId,
       );
 
+  /// A read receipt for a message. [readId] is the read message's id.
+  /// [groupId] set → the message lives in that group (the receipt goes
+  /// to the message's author only, not the whole group).
+  factory BlePacket.readReceipt({
+    required String from,
+    required String name,
+    required String readId,
+    String? groupId,
+  }) =>
+      BlePacket(
+        type: 'read',
+        id: const Uuid().v4(),
+        from: from,
+        name: name,
+        ts: DateTime.now().millisecondsSinceEpoch,
+        readId: readId,
+        groupId: groupId,
+      );
+
   Map<String, dynamic> toJson() => {
         't': type,
         'id': id,
@@ -442,6 +469,7 @@ class BlePacket {
         if (deleteId != null) 'deleteId': deleteId,
         if (reactId != null) 'reactId': reactId,
         if (reactEmoji != null) 'reactEmoji': reactEmoji,
+        if (readId != null) 'readId': readId,
         if (replyToId != null) 'replyTo': replyToId,
         if (replyToText != null) 'replyText': replyToText,
         if (replyToSender != null) 'replyName': replyToSender,
@@ -481,6 +509,7 @@ class BlePacket {
         deleteId: json['deleteId'] as String?,
         reactId: json['reactId'] as String?,
         reactEmoji: json['reactEmoji'] as String?,
+        readId: json['readId'] as String?,
         replyToId: json['replyTo'] as String?,
         replyToText: json['replyText'] as String?,
         replyToSender: json['replyName'] as String?,

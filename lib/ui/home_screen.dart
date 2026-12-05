@@ -20,10 +20,12 @@ import '../data/chat_repository.dart';
 import '../data/models.dart';
 import '../services/update_checker.dart';
 import '../transfer/fast_file_transfer.dart';
+import 'archived_screen.dart';
 import 'chat_screen.dart';
 import 'create_group_screen.dart';
 import 'group_chat_screen.dart';
 import 'nearby_sheet.dart';
+import 'starred_screen.dart';
 import 'widgets/aurora_background.dart';
 import 'widgets/radar_pulse.dart';
 
@@ -705,6 +707,13 @@ class _ConversationTile extends StatelessWidget {
   final VoidCallback onTap;
   final String? imagePath;
 
+  /// Chat-list state (local-only): muted badge, pinned marker,
+  /// manually marked unread, long-press actions menu.
+  final bool muted;
+  final bool pinned;
+  final bool markedUnread;
+  final VoidCallback? onLongPress;
+
   const _ConversationTile({
     required this.title,
     required this.subtitle,
@@ -713,12 +722,17 @@ class _ConversationTile extends StatelessWidget {
     required this.online,
     required this.onTap,
     this.imagePath,
+    this.muted = false,
+    this.pinned = false,
+    this.markedUnread = false,
+    this.onLongPress,
   });
 
   @override
   Widget build(BuildContext context) {
     return GestureDetector(
       onTap: onTap,
+      onLongPress: onLongPress,
       child: Container(
         margin: const EdgeInsets.only(bottom: 10),
         padding: const EdgeInsets.all(12),
@@ -750,13 +764,26 @@ class _ConversationTile extends StatelessWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(
-                    title,
-                    style: GoogleFonts.nunito(
-                      fontSize: 16,
-                      fontWeight: FontWeight.w700,
-                      color: CcColors.textPrimary,
-                    ),
+                  Row(
+                    children: [
+                      Flexible(
+                        child: Text(
+                          title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: GoogleFonts.nunito(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w700,
+                            color: CcColors.textPrimary,
+                          ),
+                        ),
+                      ),
+                      if (muted) ...[
+                        const SizedBox(width: 6),
+                        const Icon(Icons.volume_off_rounded,
+                            size: 14, color: CcColors.textMuted),
+                      ],
+                    ],
                   ),
                   const SizedBox(height: 2),
                   Text(
@@ -774,24 +801,36 @@ class _ConversationTile extends StatelessWidget {
             Column(
               crossAxisAlignment: CrossAxisAlignment.end,
               children: [
-                Text(
-                  formatListTime(lastTs),
-                  style: GoogleFonts.dmSans(
-                    fontSize: 11,
-                    color: CcColors.textMuted,
-                  ),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (pinned) ...[
+                      const Icon(Icons.push_pin_rounded,
+                          size: 12, color: CcColors.textMuted),
+                      const SizedBox(width: 4),
+                    ],
+                    Text(
+                      formatListTime(lastTs),
+                      style: GoogleFonts.dmSans(
+                        fontSize: 11,
+                        color: CcColors.textMuted,
+                      ),
+                    ),
+                  ],
                 ),
-                if (unread > 0) ...[
+                if (unread > 0 || markedUnread) ...[
                   const SizedBox(height: 6),
                   Container(
                     padding: const EdgeInsets.symmetric(
                         horizontal: 8, vertical: 3),
                     decoration: BoxDecoration(
-                      color: const Color(0xFF2196F3),
+                      color: muted
+                          ? CcColors.textMuted
+                          : const Color(0xFF2196F3),
                       borderRadius: BorderRadius.circular(12),
                     ),
                     child: Text(
-                      '$unread',
+                      unread > 0 ? '$unread' : '1',
                       style: GoogleFonts.nunito(
                         fontSize: 11,
                         fontWeight: FontWeight.w800,
@@ -829,6 +868,159 @@ class _ConversationTile extends StatelessWidget {
   }
 }
 
+/// Bottom-sheet actions for a chat-list row: pin / mute /
+/// mark unread / archive. All local-only state.
+void _showChatListMenu(
+  BuildContext context, {
+  required bool pinned,
+  required bool muted,
+  required bool hasUnread,
+  required VoidCallback onTogglePin,
+  required VoidCallback onToggleMute,
+  required VoidCallback onToggleMarkUnread,
+  required VoidCallback onArchive,
+}) {
+  Widget option(IconData icon, String label, VoidCallback onTap) {
+    return GestureDetector(
+      onTap: () {
+        Navigator.of(context).pop();
+        onTap();
+      },
+      child: Container(
+        margin: const EdgeInsets.only(bottom: 10),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+        decoration: CcGlass.panel(radius: 18),
+        child: Row(
+          children: [
+            Icon(icon, color: CcColors.aquaCyan, size: 22),
+            const SizedBox(width: 14),
+            Text(
+              label,
+              style: GoogleFonts.nunito(
+                fontSize: 15,
+                fontWeight: FontWeight.w700,
+                color: CcColors.textPrimary,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  showModalBottomSheet(
+    context: context,
+    backgroundColor: CcColors.deepSea,
+    shape: const RoundedRectangleBorder(
+      borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+    ),
+    builder: (sheetContext) => SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 40,
+              height: 4,
+              decoration: BoxDecoration(
+                color: Colors.white.withValues(alpha: 0.25),
+                borderRadius: BorderRadius.circular(2),
+              ),
+            ),
+            const SizedBox(height: 16),
+            option(
+              Icons.push_pin_outlined,
+              pinned ? 'Unpin chat' : 'Pin chat',
+              onTogglePin,
+            ),
+            option(
+              muted
+                  ? Icons.volume_up_outlined
+                  : Icons.volume_off_outlined,
+              muted ? 'Unmute' : 'Mute',
+              onToggleMute,
+            ),
+            option(
+              hasUnread
+                  ? Icons.mark_chat_read_outlined
+                  : Icons.mark_chat_unread_outlined,
+              hasUnread ? 'Mark as read' : 'Mark as unread',
+              onToggleMarkUnread,
+            ),
+            option(Icons.archive_outlined, 'Archive', onArchive),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
+/// Slim entry row at the top of the Chats list (Archived, Starred).
+class _ListEntryRow extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  final int? count;
+  final VoidCallback onTap;
+
+  const _ListEntryRow({
+    required this.icon,
+    required this.label,
+    this.count,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        margin: const EdgeInsets.only(bottom: 10),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
+        decoration: CcGlass.panel(radius: 18),
+        child: Row(
+          children: [
+            Icon(icon, color: CcColors.aquaCyan, size: 22),
+            const SizedBox(width: 14),
+            Expanded(
+              child: Text(
+                label,
+                style: GoogleFonts.nunito(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w700,
+                  color: CcColors.textPrimary,
+                ),
+              ),
+            ),
+            if (count != null)
+              Text(
+                '$count',
+                style: GoogleFonts.dmSans(
+                  fontSize: 13,
+                  color: CcColors.textMuted,
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Swipe background for archive (chat-list rows).
+Widget _archiveBackground() {
+  return Container(
+    margin: const EdgeInsets.only(bottom: 10),
+    padding: const EdgeInsets.only(right: 20),
+    alignment: Alignment.centerRight,
+    decoration: BoxDecoration(
+      color: CcColors.deepSea,
+      borderRadius: BorderRadius.circular(20),
+    ),
+    child: const Icon(Icons.archive_rounded, color: CcColors.aquaCyan),
+  );
+}
+
 // ─── Home page ───────────────────────────────────────────
 
 class _HomePage extends StatelessWidget {
@@ -841,7 +1033,10 @@ class _HomePage extends StatelessWidget {
     final repo = context.watch<ChatRepository>();
     final peers = ble.peers;
     final btOff = ble.btState != BluetoothLowEnergyState.poweredOn;
-    final recent = repo.conversations.take(3).toList();
+    final recent = repo.conversations
+        .where((c) => !c.archived)
+        .take(3)
+        .toList();
 
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
@@ -960,6 +1155,9 @@ class _HomePage extends StatelessWidget {
               lastTs: c.lastTs,
               unread: c.unread,
               online: online,
+              muted: c.muted,
+              pinned: c.pinned,
+              markedUnread: c.markedUnread,
               onTap: () => Navigator.of(context).push(
                 MaterialPageRoute(
                   builder: (_) => ChatScreen(
@@ -1087,7 +1285,11 @@ class _ChatsList extends StatelessWidget {
   Widget build(BuildContext context) {
     final repo = context.watch<ChatRepository>();
     final ble = context.watch<BleChatService>();
+    final archivedCount =
+        repo.conversations.where((c) => c.archived).length +
+            repo.groups.where((g) => g.archived).length;
     final convos = repo.conversations.where((c) {
+      if (c.archived) return false;
       if (query.isEmpty) return true;
       final q = query.toLowerCase();
       return c.peerName.toLowerCase().contains(q) ||
@@ -1105,6 +1307,28 @@ class _ChatsList extends StatelessWidget {
         physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
         children: [
+          if (query.isEmpty) ...[
+            if (archivedCount > 0)
+              _ListEntryRow(
+                icon: Icons.archive_outlined,
+                label: 'Archived',
+                count: archivedCount,
+                onTap: () => Navigator.of(context).push(
+                  MaterialPageRoute(
+                    builder: (_) => const ArchivedScreen(),
+                  ),
+                ),
+              ),
+            _ListEntryRow(
+              icon: Icons.star_outline_rounded,
+              label: 'Starred messages',
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute(
+                  builder: (_) => const StarredScreen(),
+                ),
+              ),
+            ),
+          ],
           if (convos.isEmpty)
             Container(
               margin: const EdgeInsets.only(top: 32),
@@ -1141,17 +1365,63 @@ class _ChatsList extends StatelessWidget {
           else
             ...convos.map((c) {
               final online = ble.linkForUser(c.peerUserId) != null;
-              return _ConversationTile(
-                title: c.peerName,
-                subtitle: c.lastMessage,
-                lastTs: c.lastTs,
-                unread: c.unread,
-                online: online,
-                onTap: () => Navigator.of(context).push(
-                  MaterialPageRoute(
-                    builder: (_) => ChatScreen(
-                      peerUserId: c.peerUserId,
-                      peerName: c.peerName,
+              return Dismissible(
+                key: ValueKey('chat-${c.peerUserId}'),
+                direction: DismissDirection.endToStart,
+                background: _archiveBackground(),
+                confirmDismiss: (_) async {
+                  await repo.setConversationState(
+                    c.peerUserId,
+                    archived: true,
+                  );
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text('Chat archived'),
+                        duration: Duration(seconds: 2),
+                      ),
+                    );
+                  }
+                  return false;
+                },
+                child: _ConversationTile(
+                  title: c.peerName,
+                  subtitle: c.lastMessage,
+                  lastTs: c.lastTs,
+                  unread: c.unread,
+                  online: online,
+                  muted: c.muted,
+                  pinned: c.pinned,
+                  markedUnread: c.markedUnread,
+                  onTap: () => Navigator.of(context).push(
+                    MaterialPageRoute(
+                      builder: (_) => ChatScreen(
+                        peerUserId: c.peerUserId,
+                        peerName: c.peerName,
+                      ),
+                    ),
+                  ),
+                  onLongPress: () => _showChatListMenu(
+                    context,
+                    pinned: c.pinned,
+                    muted: c.muted,
+                    hasUnread: c.unread > 0 || c.markedUnread,
+                    onTogglePin: () => repo.setConversationState(
+                      c.peerUserId,
+                      pinned: !c.pinned,
+                    ),
+                    onToggleMute: () => repo.setConversationState(
+                      c.peerUserId,
+                      muted: !c.muted,
+                    ),
+                    onToggleMarkUnread: () =>
+                        repo.setConversationState(
+                      c.peerUserId,
+                      markedUnread: !(c.unread > 0 || c.markedUnread),
+                    ),
+                    onArchive: () => repo.setConversationState(
+                      c.peerUserId,
+                      archived: true,
                     ),
                   ),
                 ),
@@ -1173,6 +1443,7 @@ class _GroupsList extends StatelessWidget {
   Widget build(BuildContext context) {
     final repo = context.watch<ChatRepository>();
     final groups = repo.groups.where((g) {
+      if (g.archived) return false;
       if (query.isEmpty) return true;
       final q = query.toLowerCase();
       return g.name.toLowerCase().contains(q) ||
@@ -1216,16 +1487,52 @@ class _GroupsList extends StatelessWidget {
             ),
           )
         else
-          ...groups.map((g) => _ConversationTile(
-                title: g.name,
-                subtitle: g.lastMessage,
-                lastTs: g.lastTs,
-                unread: g.unread,
-                online: false,
-                imagePath: g.photoPath,
-                onTap: () => Navigator.of(context).push(
-                  MaterialPageRoute(
-                    builder: (_) => GroupChatScreen(group: g),
+          ...groups.map((g) => Dismissible(
+                key: ValueKey('group-${g.id}'),
+                direction: DismissDirection.endToStart,
+                background: _archiveBackground(),
+                confirmDismiss: (_) async {
+                  await repo.setGroupState(g.id, archived: true);
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text('Group archived'),
+                        duration: Duration(seconds: 2),
+                      ),
+                    );
+                  }
+                  return false;
+                },
+                child: _ConversationTile(
+                  title: g.name,
+                  subtitle: g.lastMessage,
+                  lastTs: g.lastTs,
+                  unread: g.unread,
+                  online: false,
+                  imagePath: g.photoPath,
+                  muted: g.muted,
+                  pinned: g.pinned,
+                  markedUnread: g.markedUnread,
+                  onTap: () => Navigator.of(context).push(
+                    MaterialPageRoute(
+                      builder: (_) => GroupChatScreen(group: g),
+                    ),
+                  ),
+                  onLongPress: () => _showChatListMenu(
+                    context,
+                    pinned: g.pinned,
+                    muted: g.muted,
+                    hasUnread: g.unread > 0 || g.markedUnread,
+                    onTogglePin: () =>
+                        repo.setGroupState(g.id, pinned: !g.pinned),
+                    onToggleMute: () =>
+                        repo.setGroupState(g.id, muted: !g.muted),
+                    onToggleMarkUnread: () => repo.setGroupState(
+                      g.id,
+                      markedUnread: !(g.unread > 0 || g.markedUnread),
+                    ),
+                    onArchive: () =>
+                        repo.setGroupState(g.id, archived: true),
                   ),
                 ),
               )),
@@ -1414,7 +1721,7 @@ class _ProfilePage extends StatelessWidget {
         const SizedBox(height: 24),
         Center(
           child: Text(
-            'Campus Connect v0.9 · BLE-first · plaintext v1',
+            'Campus Connect v0.12 · BLE-first · encrypted v2',
             style: GoogleFonts.dmSans(
               fontSize: 11,
               color: CcColors.textMuted,
@@ -1660,8 +1967,8 @@ class _ProfilePage extends StatelessWidget {
         content: Text(
           'Nearby-first campus messaging over Bluetooth Low Energy. '
           'Chat with phones around you — no internet, no servers, no accounts.\n\n'
-          'v0.8 messages are plaintext over the air; per-conversation '
-          'encryption is on the roadmap.',
+          'Since v0.11, chats are encrypted per conversation '
+          '(X25519 + AES-GCM) once both phones have the update.',
           style: GoogleFonts.dmSans(
               color: CcColors.textSecondary, fontSize: 14),
         ),
