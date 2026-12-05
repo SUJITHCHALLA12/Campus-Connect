@@ -17,7 +17,6 @@ import '../core/constants.dart';
 import '../core/format.dart';
 import '../core/identity.dart';
 import '../data/chat_repository.dart';
-import '../data/models.dart';
 import '../services/background_mode.dart';
 import '../services/update_checker.dart';
 import '../transfer/fast_file_transfer.dart';

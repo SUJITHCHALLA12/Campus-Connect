@@ -970,14 +970,20 @@ class ChatRepository extends ChangeNotifier {
   Future<List<ChatMessage>> messagesFor(String peerUserId) async {
     final cached = _messageCache[peerUserId];
     if (cached != null) return cached;
+    // Load the MOST RECENT 500 messages: query newest-first, then
+    // flip back to chat order. The previous ascending query loaded
+    // the OLDEST 500, so in a long chat a cold start showed the
+    // beginning of the history and none of the recent messages
+    // until new ones happened to arrive.
     final rows = await _db.query(
       'messages',
       where: 'conversation_id = ?',
       whereArgs: [peerUserId],
-      orderBy: 'ts ASC',
+      orderBy: 'ts DESC',
       limit: 500,
     );
-    final messages = rows.map(ChatMessage.fromMap).toList();
+    final messages =
+        rows.map(ChatMessage.fromMap).toList().reversed.toList();
     _messageCache[peerUserId] = messages;
     return messages;
   }
@@ -1325,6 +1331,8 @@ class ChatRepository extends ChangeNotifier {
   @override
   void dispose() {
     _bleSub?.cancel();
+    _linkUpSub?.cancel();
+    unawaited(_notices.close());
     super.dispose();
   }
 }
