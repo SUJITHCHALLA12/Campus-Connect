@@ -100,6 +100,16 @@ class BleChatService extends ChangeNotifier {
       StreamController<BlePacket>.broadcast();
   Stream<BlePacket> get incoming => _incoming.stream;
 
+  /// User ids whose link completed the HELLO handshake (either
+  /// role). Emitted once per handshake, including reconnects —
+  /// the repository flushes queued outgoing messages on it
+  /// (v0.13 outbox), which is what makes background delivery of
+  /// previously-failed messages work when a peer comes back
+  /// into range.
+  final StreamController<String> _linkUp =
+      StreamController<String>.broadcast();
+  Stream<String> get linkUpEvents => _linkUp.stream;
+
   final List<StreamSubscription> _subs = [];
   Timer? _pruneTimer;
   Timer? _reconnectTimer;
@@ -250,6 +260,7 @@ class BleChatService extends ChangeNotifier {
   void dispose() {
     unawaited(stop());
     unawaited(_incoming.close());
+    unawaited(_linkUp.close());
     super.dispose();
   }
 
@@ -650,6 +661,10 @@ class BleChatService extends ChangeNotifier {
         // public key, derive the conversation key — everything after
         // this point on the link is AES-GCM sealed.
         if (!link.encrypted) await _deriveLinkKey(link, packet);
+        // The handshake is complete: tell the repository so it can
+        // flush any queued outgoing messages for this peer (v0.13).
+        final uid = link.userId;
+        if (uid != null && !_linkUp.isClosed) _linkUp.add(uid);
         break;
       case 'msg':
         _incoming.add(packet);

@@ -11,6 +11,32 @@ import '../core/identity.dart';
 import 'group_permissions.dart';
 import 'models.dart';
 
+/// A stored incoming message, announced for background
+/// notifications (v0.13). The background-mode service listens and
+/// posts a system notification when the app is not in the
+/// foreground; the UI itself never uses this.
+class IncomingNotice {
+  /// Conversation (peer user id) or group id the message landed in.
+  final String conversationId;
+
+  /// Notification title: the peer's name, or the group name.
+  final String title;
+
+  /// One-line preview (group messages are prefixed with the
+  /// sender's name).
+  final String preview;
+
+  /// The conversation is muted — the listener must not alert.
+  final bool muted;
+
+  const IncomingNotice({
+    required this.conversationId,
+    required this.title,
+    required this.preview,
+    required this.muted,
+  });
+}
+
 /// Persists chats and exposes them to the UI.
 ///
 /// Subscribes to [BleChatService.incoming]: received `msg` packets are
@@ -21,8 +47,19 @@ import 'models.dart';
 class ChatRepository extends ChangeNotifier {
   late Database _db;
   StreamSubscription<BlePacket>? _bleSub;
+  StreamSubscription<String>? _linkUpSub;
   IdentityStore? _identity;
   BleChatService? _ble;
+
+  /// Stored incoming messages, announced for background
+  /// notifications (see [IncomingNotice]).
+  final StreamController<IncomingNotice> _notices =
+      StreamController<IncomingNotice>.broadcast();
+  Stream<IncomingNotice> get incomingNotices => _notices.stream;
+
+  /// Peers/groups with an outbox flush currently running, so a
+  /// reconnect storm can't flush the same queue twice at once.
+  final Set<String> _flushing = {};
 
   /// Message ids a read receipt has already been sent for this
   /// session, so reopening a chat doesn't re-flood the link.
@@ -95,6 +132,168 @@ class ChatRepository extends ChangeNotifier {
           break;
       }
     });
+    // Outbox (v0.13): when a peer's link completes its handshake —
+    // in the foreground or in the background — retry the text
+    // messages that previously failed to reach them. This is the
+    // automatic version of the tap-to-resend flow.
+    _linkUpSub?.cancel();
+    _linkUpSub = ble.linkUpEvents.listen((userId) {
+      unawaited(flushOutboxFor(userId));
+    });
+  }
+
+  /// Announces a stored incoming message for background
+  /// notification. [title] is the peer or group name; muted
+  /// conversations are flagged so the listener can stay silent.
+  void _emitNotice({
+    required String conversationId,
+    required String title,
+    required String preview,
+  }) {
+    var muted = false;
+    for (final c in _conversations) {
+      if (c.peerUserId == conversationId) {
+        muted = c.muted;
+        break;
+      }
+    }
+    if (!muted) {
+      final g = groupById(conversationId);
+      if (g != null) muted = g.muted;
+    }
+    if (_notices.isClosed) return;
+    _notices.add(IncomingNotice(
+      conversationId: conversationId,
+      title: title,
+      preview: preview,
+      muted: muted,
+    ));
+  }
+
+  /// Delivers queued outgoing text messages for the peer whose
+  /// link just came up (v0.13 outbox flush).
+  ///
+  /// Follows the manual resend contract exactly (see ARCHITECTURE
+  /// "Reconnect + resend"): the failed row is deleted and a FRESH
+  /// message with a new id is sent, so the peer can never receive
+  /// a duplicate — a `failed` row only exists when the write never
+  /// completed, but the fresh id keeps that guarantee structural
+  /// rather than assumed. Group messages fan out to every
+  /// currently-linked member, mirroring the group screen's resend;
+  /// at least one delivery counts as sent (the ack flips it to
+  /// delivered), none marks the fresh copy failed again.
+  ///
+  /// Files/voice are NOT auto-flushed: a failed transfer may be
+  /// large, and silently restarting one in the background could
+  /// burn the peer's battery and the radio for minutes. They keep
+  /// the manual tap-to-resend flow.
+  Future<void> flushOutboxFor(String userId) async {
+    final ble = _ble;
+    final identity = _identity;
+    if (ble == null || identity == null) return;
+    if (!_flushing.add(userId)) return;
+    try {
+      // ── 1:1 text messages for this peer ──
+      final rows = await _db.query(
+        'messages',
+        where: 'conversation_id = ? AND direction = ? AND '
+            'status = ? AND kind = ? AND deleted = 0',
+        whereArgs: [
+          userId,
+          MessageDirection.outgoing.index,
+          MessageStatus.failed.index,
+          MessageKind.text.index,
+        ],
+        orderBy: 'ts ASC',
+        limit: 50,
+      );
+      String peerName = 'Campus user';
+      for (final c in _conversations) {
+        if (c.peerUserId == userId) {
+          peerName = c.peerName;
+          break;
+        }
+      }
+      for (final row in rows) {
+        final m = ChatMessage.fromMap(row);
+        await deleteMessageLocal(m.id);
+        final packet = BlePacket.msg(
+          from: identity.userId,
+          name: identity.displayName,
+          text: m.text,
+          replyToId: m.replyToId,
+          replyToText: m.replyToText,
+          replyToSender: m.replyToSender,
+          forwarded: m.forwarded,
+        );
+        await saveOutgoing(
+          peerUserId: userId,
+          peerName: peerName,
+          packet: packet,
+        );
+        final ok = await ble.sendTo(userId, packet);
+        if (!ok) {
+          // The link dropped again mid-flush — keep the fresh
+          // copy as failed and stop; the next link-up retries.
+          await markFailed(packet.id);
+          break;
+        }
+      }
+
+      // ── Group text messages in groups this peer belongs to ──
+      for (final group in _groups) {
+        if (!group.members.containsKey(userId)) continue;
+        final groupRows = await _db.query(
+          'messages',
+          where: 'conversation_id = ? AND direction = ? AND '
+              'status = ? AND kind = ? AND deleted = 0',
+          whereArgs: [
+            group.id,
+            MessageDirection.outgoing.index,
+            MessageStatus.failed.index,
+            MessageKind.text.index,
+          ],
+          orderBy: 'ts ASC',
+          limit: 20,
+        );
+        for (final row in groupRows) {
+          final m = ChatMessage.fromMap(row);
+          await deleteMessageLocal(m.id);
+          final members = Map<String, String>.from(group.members)
+            ..[identity.userId] = identity.displayName;
+          final packet = BlePacket.groupMsg(
+            from: identity.userId,
+            name: identity.displayName,
+            text: m.text,
+            groupId: group.id,
+            groupName: group.name,
+            members: members,
+            replyToId: m.replyToId,
+            replyToText: m.replyToText,
+            replyToSender: m.replyToSender,
+            forwarded: m.forwarded,
+            ownerId: group.ownerId,
+            permissions: group.permissions,
+          );
+          await saveOutgoingGroupMsg(group: group, packet: packet);
+          var delivered = 0;
+          for (final memberId in group.members.keys) {
+            if (memberId == identity.userId) continue;
+            if (await ble.sendTo(memberId, packet)) delivered++;
+          }
+          if (delivered == 0) {
+            await markFailed(packet.id);
+          } else {
+            await markDelivered(packet.id);
+          }
+        }
+      }
+    } catch (_) {
+      // A flush failure must never break the link handler chain;
+      // whatever remains failed is retried on the next link-up.
+    } finally {
+      _flushing.remove(userId);
+    }
   }
 
   Future<void> _reloadConversations() async {
@@ -250,6 +449,12 @@ class ChatRepository extends ChangeNotifier {
       lastMessage: message.text,
       ts: message.ts,
       unreadDelta: openConversationId == groupId ? 0 : 1,
+    );
+    _emitNotice(
+      conversationId: groupId,
+      title: group.name,
+      preview: '${packet.name.isEmpty ? 'Someone' : packet.name}: '
+          '${message.text}',
     );
     // The group is on screen — receipt this message at once.
     if (openConversationId == groupId) {
@@ -874,6 +1079,11 @@ class ChatRepository extends ChangeNotifier {
       ts: message.ts,
       unreadDelta: openConversationId == packet.from ? 0 : 1,
     );
+    _emitNotice(
+      conversationId: packet.from,
+      title: packet.name.isEmpty ? 'Campus user' : packet.name,
+      preview: message.text,
+    );
     // The chat is on screen — receipt this message at once.
     if (openConversationId == packet.from) {
       await sendReadReceipts(packet.from);
@@ -956,6 +1166,13 @@ class ChatRepository extends ChangeNotifier {
         ts: message.ts,
         unreadDelta: openConversationId == groupId ? 0 : 1,
       );
+      _emitNotice(
+        conversationId: groupId,
+        title: groupById(groupId)?.name ?? 'Group chat',
+        preview: kind == MessageKind.voice
+            ? '🎤 Voice message'
+            : '📎 ${message.text}',
+      );
       return;
     }
     await _upsertConversation(
@@ -966,6 +1183,13 @@ class ChatRepository extends ChangeNotifier {
           : '📎 ${message.text}',
       ts: message.ts,
       unreadDelta: openConversationId == packet.from ? 0 : 1,
+    );
+    _emitNotice(
+      conversationId: packet.from,
+      title: packet.name.isEmpty ? 'Campus user' : packet.name,
+      preview: kind == MessageKind.voice
+          ? '🎤 Voice message'
+          : '📎 ${message.text}',
     );
   }
 
