@@ -7,7 +7,7 @@ import 'package:uuid/uuid.dart';
 
 import '../data/group_permissions.dart';
 
-/// Wire protocol for the Campus Connect BLE transport (v1).
+/// Wire protocol for the Campus Connect BLE transport.
 ///
 /// Role model: every phone runs BOTH roles at once —
 ///   * peripheral: hosts the Campus Connect GATT service and advertises it
@@ -21,9 +21,12 @@ import '../data/group_permissions.dart';
 ///   * RX (central --write--> peripheral)
 ///   * TX (peripheral --notify--> central)
 ///
-/// SECURITY NOTE (v1): packets are plaintext. The frame header reserves a
-/// version byte so a future version can negotiate ECDH + AES-GCM without
-/// changing the framing. Do not describe v1 as end-to-end encrypted.
+/// SECURITY (M2): after the HELLO exchange, all packets on a link
+/// between two M2-capable phones are AES-256-GCM encrypted with a
+/// per-conversation key derived from an X25519 exchange (the public
+/// keys ride in HELLO; see crypto.dart). Encrypted payloads travel in
+/// frames with version byte 0x02; plaintext frames (HELLO itself, and
+/// whole links to pre-M2 peers) keep version 0x01.
 abstract final class BleProtocol {
   static final UUID serviceUuid =
       UUID.fromString('f2a7b1c0-9d3e-4f5a-8b6c-1d2e3f4a5b6c');
@@ -36,13 +39,15 @@ abstract final class BleProtocol {
 
   /// Frame layout (see docs/PROTOCOL.md):
   ///   [0]    magic 0xCC
-  ///   [1]    version 0x01
+  ///   [1]    version: 0x01 = plaintext payload, 0x02 = AES-GCM
+  ///          encrypted payload (M2)
   ///   [2..9] message id (8 random bytes)
   ///   [10]   total chunk count (1..255)
   ///   [11]   chunk index (0-based)
   ///   [12..] payload bytes
   static const int frameMagic = 0xCC;
   static const int frameVersion = 0x01;
+  static const int frameVersionEncrypted = 0x02;
   static const int frameHeaderLength = 12;
   static const int maxChunks = 255;
 
@@ -68,7 +73,8 @@ abstract final class BleProtocol {
 /// A logical packet exchanged over a BLE link.
 ///
 /// JSON-encoded, then split into frames by [FrameCodec]. Types:
-///   * hello — identity exchange right after connect (carries shortId too)
+///   * hello — identity exchange right after connect (carries shortId
+///             and, on M2 builds, the X25519 public key `pub`)
 ///   * msg   — a chat message
 ///   * ack   — delivery acknowledgement for a msg id
 ///   * bye   — graceful link teardown notice
@@ -97,6 +103,10 @@ class BlePacket {
   final int ts;
   final String? text;
   final String? shortId;
+
+  /// X25519 identity public key (base64, 32 bytes), carried on HELLO
+  /// only — the M2 key exchange. Absent on pre-M2 peers' HELLOs.
+  final String? pubKey;
   final String? fileName;
   final int? fileSize;
   final String? mimeType;
@@ -130,6 +140,7 @@ class BlePacket {
     required this.ts,
     this.text,
     this.shortId,
+    this.pubKey,
     this.fileName,
     this.fileSize,
     this.mimeType,
@@ -155,6 +166,7 @@ class BlePacket {
     required String from,
     required String name,
     required String shortId,
+    String? pubKey,
   }) =>
       BlePacket(
         type: 'hello',
@@ -163,6 +175,7 @@ class BlePacket {
         name: name,
         ts: DateTime.now().millisecondsSinceEpoch,
         shortId: shortId,
+        pubKey: pubKey,
       );
 
   factory BlePacket.msg({
@@ -415,6 +428,7 @@ class BlePacket {
         'ts': ts,
         if (text != null) 'text': text,
         if (shortId != null) 'sid': shortId,
+        if (pubKey != null) 'pub': pubKey,
         if (fileName != null) 'fileName': fileName,
         if (fileSize != null) 'fileSize': fileSize,
         if (mimeType != null) 'mime': mimeType,
@@ -451,6 +465,7 @@ class BlePacket {
         ts: (json['ts'] as num?)?.toInt() ?? 0,
         text: json['text'] as String?,
         shortId: json['sid'] as String?,
+        pubKey: json['pub'] as String?,
         fileName: json['fileName'] as String?,
         fileSize: (json['fileSize'] as num?)?.toInt(),
         mimeType: json['mime'] as String?,
@@ -490,8 +505,13 @@ class BlePacket {
 /// One [FrameReassembler] instance is kept per link direction; frames carry
 /// a random 8-byte message id so interleaved messages reassemble correctly.
 class FrameCodec {
+  /// Splits [payload] into frames stamped with frame [version]
+  /// ([BleProtocol.frameVersion] for plaintext,
+  /// [BleProtocol.frameVersionEncrypted] for an AES-GCM-sealed
+  /// payload).
   static List<Uint8List> encode(Uint8List payload,
-      {required int chunkSize}) {
+      {required int chunkSize,
+      int version = BleProtocol.frameVersion}) {
     assert(chunkSize >= 8 && chunkSize <= 512);
     final random = Random.secure();
     final msgId =
@@ -508,7 +528,7 @@ class FrameCodec {
           Uint8List(BleProtocol.frameHeaderLength + (end - start));
       final header = ByteData.sublistView(frame);
       header.setUint8(0, BleProtocol.frameMagic);
-      header.setUint8(1, BleProtocol.frameVersion);
+      header.setUint8(1, version);
       frame.setRange(2, 10, msgId);
       header.setUint8(10, total);
       header.setUint8(11, i);
@@ -520,24 +540,42 @@ class FrameCodec {
   }
 }
 
+/// A fully reassembled payload plus the frame version it arrived
+/// with, so the transport knows whether [bytes] is a plaintext packet
+/// or an AES-GCM-sealed one it must decrypt first (M2).
+class ReassembledPayload {
+  final Uint8List bytes;
+  final int version;
+  const ReassembledPayload(this.bytes, this.version);
+
+  bool get encrypted => version == BleProtocol.frameVersionEncrypted;
+}
+
 class _Assembly {
   final int total;
+  final int version;
   final Map<int, Uint8List> chunks = {};
   final DateTime startedAt = DateTime.now();
-  _Assembly(this.total);
+  _Assembly(this.total, this.version);
 }
 
 class FrameReassembler {
   final Map<String, _Assembly> _pending = {};
 
   /// Feeds one received frame. Returns the complete payload once every
-  /// chunk of the message has arrived, otherwise null.
-  Uint8List? add(Uint8List frame) {
+  /// chunk of the message has arrived, otherwise null. Frames with an
+  /// unknown version byte, or a version that changes mid-message, are
+  /// dropped.
+  ReassembledPayload? add(Uint8List frame) {
     _prune();
     if (frame.length < BleProtocol.frameHeaderLength) return null;
     final header = ByteData.sublistView(frame);
     if (header.getUint8(0) != BleProtocol.frameMagic) return null;
-    if (header.getUint8(1) != BleProtocol.frameVersion) return null;
+    final version = header.getUint8(1);
+    if (version != BleProtocol.frameVersion &&
+        version != BleProtocol.frameVersionEncrypted) {
+      return null;
+    }
     final key = frame
         .sublist(2, 10)
         .map((b) => b.toRadixString(16).padLeft(2, '0'))
@@ -546,8 +584,11 @@ class FrameReassembler {
     final index = header.getUint8(11);
     if (total == 0 || index >= total) return null;
 
-    final assembly = _pending.putIfAbsent(key, () => _Assembly(total));
-    if (assembly.total != total) return null; // corrupted stream; drop
+    final assembly =
+        _pending.putIfAbsent(key, () => _Assembly(total, version));
+    if (assembly.total != total || assembly.version != version) {
+      return null; // corrupted stream; drop
+    }
     assembly.chunks[index] =
         frame.sublist(BleProtocol.frameHeaderLength);
     if (assembly.chunks.length != total) return null;
@@ -557,7 +598,7 @@ class FrameReassembler {
     for (var i = 0; i < total; i++) {
       out.addAll(assembly.chunks[i]!);
     }
-    return Uint8List.fromList(out);
+    return ReassembledPayload(Uint8List.fromList(out), version);
   }
 
   void _prune() {

@@ -1,7 +1,7 @@
 name: campus_connect
 description: Campus Connect — nearby-first campus messaging over Bluetooth Low Energy.
 publish_to: 'none'
-version: 0.10.1+9
+version: 0.11.0+10
 
 environment:
   sdk: ^3.6.0
@@ -18,6 +18,12 @@ dependencies:
   shared_preferences: ^2.3.3
   permission_handler: ^12.0.0
   device_info_plus: ^11.2.0
+
+  # M2 privacy hardening: X25519 ECDH + AES-256-GCM (cryptography)
+  # and the identity private key in the platform keystore
+  # (flutter_secure_storage: Android Keystore-backed storage).
+  cryptography: ^2.7.0
+  flutter_secure_storage: ^9.2.2
 
   # Startup popups: open Bluetooth settings, check for app updates.
   android_intent_plus: ^5.0.0

@@ -1,4 +1,4 @@
-# Campus Connect — Architecture (v0.7)
+# Campus Connect — Architecture (v0.11)
 
 ## Decision log
 
@@ -10,6 +10,7 @@
 | 4 | **`bluetooth_low_energy` package** | `flutter_blue_plus` is central-role only — a two-phone chat needs each phone to advertise too. This package supports both roles on Android/iOS. |
 | 5 | **sqflite local store** | No server ⇒ the database is the message store. Conversations + messages persist across restarts. |
 | 6 | **Plaintext v1, crypto as explicit milestone** | Shipping the transport first, then adding ECDH+AES-GCM. The privacy goal is recorded, not claimed. |
+| 7 | **M2 encryption: static X25519 identity keys + per-conversation AES-GCM (v0.11)** | One long-term identity key pair per install (private key in the platform keystore); HELLO carries the public key; the pairwise conversation key is HKDF-SHA256 over the ECDH secret. Static keys keep the exchange to zero extra round-trips and let the fast file paths encrypt to offline peers; the cost — no forward secrecy, no key authentication — is recorded in the M2 section, not hidden. |
 
 ## Component map
 
@@ -26,6 +27,8 @@ lib/
   ble/
     ble_protocol.dart  UUIDs, adv name format, BlePacket, FrameCodec
     ble_transport.dart BleChatService: peripheral + central roles, links, routing
+    crypto.dart        M2: X25519 identity keys (keystore), HKDF
+                       conversation keys, AES-GCM payload + file cipher
   transfer/
     fast_file_transfer.dart FastFileTransferService: Nearby → Wi-Fi
                        Direct → BLE file transfer (v0.10)
@@ -245,9 +248,11 @@ unchanged; the fast paths are out-of-band (see `docs/PROTOCOL.md`).
    name, mime, group id, sender, kind); the receiver pairs them by
    payload id, copies the file into `received/` and stores the same
    file/voice message as the BLE path. Connections are
-   auto-accepted; the auth token is NOT verified (same plaintext
-   posture as v1 BLE). The service starts with the home screen,
-   once the identity exists.
+   auto-accepted; the auth token is NOT verified — but since M2 the
+   file bytes themselves are sealed with the pairwise conversation
+   key whenever the peer's key is known (see "Encryption (M2)"), so
+   an unverified connection still only ever carries ciphertext.
+   The service starts with the home screen, once the identity exists.
 2. **Raw Wi-Fi Direct** (fallback) via hand-written Kotlin
    (`WifiDirectHelper.kt`, MethodChannel
    `com.sujithchalla.campusconnect/wifi_direct`) — no plugin. The
@@ -277,6 +282,46 @@ needed for Nearby / Wi-Fi Direct discovery),
 `READ_EXTERNAL_STORAGE` (≤ API 32, file payloads). On Android 10–12
 the location permission is requested at fast-transfer start.
 
+## Encryption (M2, v0.11)
+
+Wire details live in `docs/PROTOCOL.md` ("Encryption"); this is the
+architecture view. Implementation: `lib/ble/crypto.dart`
+(`IdentityCrypto`, `FileCipher`), hooked into the transport — every
+send passes through `BleChatService._writeToLink` and every receive
+through its reassembler, so no feature (chat, groups, edits,
+reactions, acks, BLE files) can accidentally bypass the sealing.
+
+- **Keys.** One long-term X25519 identity key pair per install,
+  generated on first start. The private key's seed is stored only
+  via flutter_secure_storage (Android Keystore-wrapped); peer public
+  keys are remembered in the same store. Conversation keys are
+  derived in memory and cached per peer for the process lifetime.
+- **Exchange.** HELLO carries `pub`. Both sides derive the pairwise
+  key (X25519 → HKDF-SHA256, salt = sorted user ids). From then on
+  the link's packets are AES-256-GCM sealed in v2 (0x02) frames;
+  HELLO stays plaintext by necessity. Incoming payload handling on a
+  link is serialised so the HELLO that derives the key is always
+  processed before sealed payloads behind it.
+- **Downgrade guard.** Once a link is keyed, plaintext packets other
+  than HELLO are dropped. A pre-M2 peer (no `pub` in HELLO) keeps the
+  whole link plaintext v1 — full interop, no encryption.
+- **Fast paths.** File bytes are sealed with the same pairwise key
+  (streaming 1 MiB-chunk AES-GCM, `FileCipher`) whenever the peer's
+  public key is known, on both Nearby and Wi-Fi Direct (metadata /
+  handshake flag `enc`). Unknown-key peers get plaintext, as before.
+- **Group chats** need no group key: fan-out means each member's
+  copy is sealed with that member's pairwise key on their own link.
+- **Honest limits.** Static identity keys ⇒ no forward secrecy, and
+  keys are unauthenticated (no safety numbers yet), so a MITM at the
+  first exchange is possible in principle. Both are recorded future
+  work (ephemeral ratchet; QR/safety-number verification), not
+  silently omitted. Messages at rest are unchanged: the sqflite
+  store is not encrypted (device lock + Android sandbox protect it).
+
+Unit coverage: `test/m2_crypto_test.dart` — two-party key agreement,
+key persistence, payload + file tamper rejection, third-party
+isolation, v2 framing.
+
 ## Data flow (sending "hi")
 
 1. `ChatScreen` builds `BlePacket.msg` → `ChatRepository.saveOutgoing` (status: sent).
@@ -298,8 +343,10 @@ the location permission is requested at fast-transfer start.
 
 - **M1 — BLE chat MVP (this build):** onboarding, nearby discovery, 1:1 chat,
   local persistence, delivery acks. Plaintext.
-- **M2 — Privacy hardening:** X25519 ECDH per conversation + AES-GCM frames,
-  frame version bump, key storage in platform keystore.
+- **M2 — Privacy hardening (DONE, v0.11):** X25519 ECDH per conversation +
+  AES-GCM frames, frame version bump (0x02), key storage in platform
+  keystore. Fast-path file bytes sealed with the same keys. See
+  "Encryption (M2)" above.
 - **M3 — Group chat:** local group sessions over the same transport.
 - **M4 — Internet relay (optional):** use the retained Supabase project as a
   store-and-forward relay for distant users; BLE stays the nearby path.
@@ -308,6 +355,7 @@ the location permission is requested at fast-transfer start.
 ## Known limitations (v1)
 
 - Android only; BLE doesn't work on emulators — test on 2 physical phones.
-- Plaintext over the air (see M2).
+- Encryption is on between M2 builds; links to pre-M2 builds are
+  plaintext (see M2). No forward secrecy / key authentication yet.
 - No background operation yet: chats work while the app is open.
 - Range is classic BLE (~10–30 m); no mesh relaying yet.

@@ -3,11 +3,13 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:bluetooth_low_energy/bluetooth_low_energy.dart';
+import 'package:cryptography/cryptography.dart' show SecretKey;
 import 'package:flutter/foundation.dart';
 
 import '../core/constants.dart';
 import '../core/identity.dart';
 import 'ble_protocol.dart';
+import 'crypto.dart';
 import 'file_transfer.dart';
 
 /// A nearby phone heard advertising the Campus Connect service.
@@ -46,6 +48,19 @@ class PeerLink {
   int chunkSize;
   final FrameReassembler reassembler = FrameReassembler();
 
+  /// M2 per-conversation AES-256 key for this peer, derived from the
+  /// X25519 public keys exchanged in HELLO. Null until the exchange
+  /// completes — and forever null for pre-M2 peers, whose links stay
+  /// plaintext v1.
+  SecretKey? conversationKey;
+
+  bool get encrypted => conversationKey != null;
+
+  /// Serialises incoming-payload handling on this link: the peer's
+  /// HELLO (which derives [conversationKey]) is always fully
+  /// processed before any encrypted payload that follows it.
+  Future<void> incomingChain = Future.value();
+
   PeerLink({
     required this.shortId,
     this.userId,
@@ -67,6 +82,10 @@ class PeerLink {
 /// and [btState] via [ChangeNotifier].
 class BleChatService extends ChangeNotifier {
   final IdentityStore identity;
+
+  /// M2 identity keys (X25519). Loaded/created in [start]; the
+  /// private key never leaves the platform keystore (see crypto.dart).
+  final IdentityCrypto crypto = IdentityCrypto();
 
   final CentralManager _central = CentralManager();
   final PeripheralManager _peripheral = PeripheralManager();
@@ -146,6 +165,13 @@ class BleChatService extends ChangeNotifier {
 
   Future<void> start() async {
     if (_running) return;
+
+    // M2: load (or create) the X25519 identity key pair so HELLO can
+    // carry our public key. A keystore failure must not stop the app
+    // starting — links simply stay plaintext v1.
+    try {
+      await crypto.loadOrCreate();
+    } catch (_) {}
 
     _btState = _central.state;
     _subs.add(_central.stateChanged.listen((e) {
@@ -278,6 +304,48 @@ class BleChatService extends ChangeNotifier {
     return _links.containsKey(shortId);
   }
 
+  /// Our HELLO packet, carrying the M2 X25519 public key when the
+  /// identity key pair is available.
+  BlePacket _helloPacket() => BlePacket.hello(
+        from: identity.userId,
+        name: identity.displayName,
+        shortId: identity.shortId,
+        pubKey: crypto.isReady ? crypto.publicKeyBase64 : null,
+      );
+
+  /// Runs the M2 key exchange for [link] from the peer's HELLO:
+  /// derives the per-conversation AES key from their public key and
+  /// remembers the key for the fast file paths. No-op (the link stays
+  /// plaintext) when either side has no key — e.g. a pre-M2 peer.
+  Future<void> _deriveLinkKey(PeerLink link, BlePacket hello) async {
+    final peerPub = hello.pubKey;
+    if (peerPub == null || !crypto.isReady) return;
+    final key = await crypto.conversationKey(
+      myUserId: identity.userId,
+      peerUserId: hello.from,
+      peerPublicKeyBase64: peerPub,
+    );
+    if (key == null) return;
+    link.conversationKey = key;
+    unawaited(crypto.storePeerPublicKey(hello.from, peerPub));
+  }
+
+  /// Decrypts (for a v2 encrypted frame) and routes one reassembled
+  /// payload from [link]. Undecryptable payloads are dropped silently,
+  /// exactly like corrupt frames.
+  Future<void> _handlePayload(
+      PeerLink link, ReassembledPayload frame) async {
+    var payload = frame.bytes;
+    if (frame.encrypted) {
+      final key = link.conversationKey;
+      if (key == null) return; // sealed frame before handshake: drop
+      final clear = await IdentityCrypto.decryptPayload(key, payload);
+      if (clear == null) return; // tampered / wrong key: drop
+      payload = clear;
+    }
+    await _handlePacket(link, payload, wasEncrypted: frame.encrypted);
+  }
+
   void _onDiscovered(DiscoveredEventArgs e) {
     final parsed = BleProtocol.parseAdvName(e.advertisement.name);
     if (parsed == null) return;
@@ -381,13 +449,7 @@ class BleChatService extends ChangeNotifier {
       _links[peer.shortId] = link;
       peer.linkUp = true;
 
-      await _writeToLink(
-          link,
-          BlePacket.hello(
-            from: identity.userId,
-            name: identity.displayName,
-            shortId: identity.shortId,
-          ));
+      await _writeToLink(link, _helloPacket());
       notifyListeners();
     } catch (_) {
       // Link failed; the next discovery round will retry.
@@ -436,8 +498,16 @@ class BleChatService extends ChangeNotifier {
       }
     }
     if (link == null) return;
-    final payload = link.reassembler.add(e.value);
-    if (payload != null) _handlePacket(link, payload);
+    final frame = link.reassembler.add(e.value);
+    if (frame != null) {
+      // Chain the handling so the HELLO that derives the link's key
+      // is fully processed before any sealed payload behind it. The
+      // onError arm keeps one bad payload from wedging the chain.
+      link.incomingChain = link.incomingChain.then(
+        (_) => _handlePayload(link, frame),
+        onError: (_) => _handlePayload(link, frame),
+      );
+    }
   }
 
   // ---------------------------------------------------- peripheral role RX
@@ -455,8 +525,21 @@ class BleChatService extends ChangeNotifier {
     final ckey = e.central.uuid.toString();
     final reassembler =
         _incomingReassemblers.putIfAbsent(ckey, () => FrameReassembler());
-    final payload = reassembler.add(e.request.value);
-    if (payload == null) return;
+    final frame = reassembler.add(e.request.value);
+    if (frame == null) return;
+
+    var link = _linkForCentral(ckey);
+
+    // A sealed (v2) payload can only arrive once the link exists and
+    // its key was derived from the plaintext HELLO that created it.
+    var payload = frame.bytes;
+    if (frame.encrypted) {
+      final key = link?.conversationKey;
+      if (key == null) return;
+      final clear = await IdentityCrypto.decryptPayload(key, payload);
+      if (clear == null) return; // tampered / wrong key: drop
+      payload = clear;
+    }
 
     BlePacket packet;
     try {
@@ -466,7 +549,6 @@ class BleChatService extends ChangeNotifier {
     }
     if (packet.from == identity.userId) return;
 
-    var link = _linkForCentral(ckey);
     if (link == null) {
       // First contact on this link must be a HELLO carrying the short id.
       if (packet.type != 'hello' ||
@@ -490,17 +572,14 @@ class BleChatService extends ChangeNotifier {
       );
       _links[link.shortId] = link;
       _userIdToShortId[packet.from] = link.shortId;
+      // M2: derive the conversation key BEFORE answering, so anything
+      // the peer sends after our HELLO can already be sealed.
+      await _deriveLinkKey(link, packet);
       // Answer the handshake so the central learns our full identity.
-      await _writeToLink(
-          link,
-          BlePacket.hello(
-            from: identity.userId,
-            name: identity.displayName,
-            shortId: identity.shortId,
-          ));
+      await _writeToLink(link, _helloPacket());
       notifyListeners();
     }
-    _handlePacket(link, payload);
+    await _handlePacket(link, payload, wasEncrypted: frame.encrypted);
   }
 
   PeerLink? _linkForCentral(String centralKey) {
@@ -535,7 +614,8 @@ class BleChatService extends ChangeNotifier {
 
   // -------------------------------------------------------------- packets
 
-  void _handlePacket(PeerLink link, Uint8List payload) {
+  Future<void> _handlePacket(PeerLink link, Uint8List payload,
+      {bool wasEncrypted = false}) async {
     late BlePacket packet;
     try {
       packet = BlePacket.decode(payload);
@@ -543,6 +623,14 @@ class BleChatService extends ChangeNotifier {
       return;
     }
     if (packet.from == identity.userId) return; // ignore our own echo
+
+    // Downgrade guard: once this link has a conversation key, the
+    // only plaintext packet still accepted is HELLO (a handshake
+    // retry). Everything else must arrive sealed — a plaintext msg
+    // here means a downgrade attempt or a confused peer; drop it.
+    if (!wasEncrypted && link.encrypted && packet.type != 'hello') {
+      return;
+    }
 
     // Learn / refresh the peer's full identity.
     if (link.userId == null) {
@@ -555,7 +643,11 @@ class BleChatService extends ChangeNotifier {
 
     switch (packet.type) {
       case 'hello':
-        break; // identity already recorded above
+        // M2 key exchange: when this HELLO carried the peer's X25519
+        // public key, derive the conversation key — everything after
+        // this point on the link is AES-GCM sealed.
+        if (!link.encrypted) await _deriveLinkKey(link, packet);
+        break;
       case 'msg':
         _incoming.add(packet);
         unawaited(_writeToLink(
@@ -655,8 +747,18 @@ class BleChatService extends ChangeNotifier {
   }
 
   Future<void> _writeToLink(PeerLink link, BlePacket packet) async {
-    final frames =
-        FrameCodec.encode(packet.encode(), chunkSize: link.chunkSize);
+    // M2: seal every post-handshake packet when the link has a
+    // conversation key; sealed payloads travel in v2 frames. HELLO
+    // itself always stays plaintext (it carries the key exchange).
+    var payload = packet.encode();
+    var version = BleProtocol.frameVersion;
+    final key = link.conversationKey;
+    if (key != null && packet.type != 'hello') {
+      payload = await IdentityCrypto.encryptPayload(key, payload);
+      version = BleProtocol.frameVersionEncrypted;
+    }
+    final frames = FrameCodec.encode(payload,
+        chunkSize: link.chunkSize, version: version);
     if (link.iAmCentral) {
       final peripheral = link.peripheral!;
       final rx = link.rxChar!;

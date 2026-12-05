@@ -1,8 +1,14 @@
-# Campus Connect BLE Wire Protocol — v1
+# Campus Connect BLE Wire Protocol — v2
 
 This document is the source of truth for how two phones talk to each other.
 Both sides implement it identically; there is no client/server asymmetry
 beyond the BLE central/peripheral roles.
+
+Protocol v2 (app milestone M2, app v0.11) adds end-to-end encryption:
+an X25519 key exchange in HELLO and AES-256-GCM sealed payloads in
+version-0x02 frames. See "Encryption" below. v1 framing and packet
+JSON are otherwise unchanged, and links to pre-M2 peers still run
+plaintext v1 end to end.
 
 ## Roles
 
@@ -46,7 +52,8 @@ is tiny (20 bytes at MTU 23, ~509 at MTU 512). Frame layout:
 
 ```
 [0]    0xCC            magic
-[1]    0x01            version (bit 7 reserved: future "encrypted" flag)
+[1]    version         0x01 = plaintext payload · 0x02 = AES-GCM
+                       sealed payload (see "Encryption")
 [2..9] 8 random bytes  message id (lets interleaved messages reassemble)
 [10]   uint8           total chunk count (1..255)
 [11]   uint8           chunk index (0-based)
@@ -58,14 +65,16 @@ The sender queries the real ATT limit (`getMaximumWriteLength` /
 `limit − 12` bytes. MTU 512 is requested; if negotiation fails, chunking
 still works at the 20-byte minimum.
 
-Incomplete assemblies expire after 30 s. Unknown magic/version frames are
-dropped.
+Incomplete assemblies expire after 30 s. Frames with an unknown magic
+or version, or whose version changes mid-message, are dropped.
 
 ## Packets
 
 ```jsonc
-// hello — first packet on every link, both directions
-{"t":"hello","id":"<uuid>","from":"<userId>","name":"<display>","ts":123,"sid":"<shortId>"}
+// hello — first packet on every link, both directions. Always
+// plaintext (it carries the key exchange). "pub" is the sender's
+// X25519 identity public key, base64 — present on M2 builds only.
+{"t":"hello","id":"<uuid>","from":"<userId>","name":"<display>","ts":123,"sid":"<shortId>","pub":"<base64 X25519 public key>"}
 
 // msg — a chat message
 {"t":"msg","id":"<uuid>","from":"<userId>","name":"<display>","ts":123,"text":"hello"}
@@ -154,6 +163,58 @@ When `gid` is set on the file packets, the file is stored in that
 group conversation instead of the 1:1 chat with the sender (group
 files fan out: the sender runs one transfer per member).
 
+## Encryption (protocol v2 — app milestone M2)
+
+**Identity keys.** Every install generates one long-term X25519 key
+pair. The private key's seed is stored only in the platform keystore
+(flutter_secure_storage; on Android, storage wrapped by an Android
+Keystore key). It is never written to SharedPreferences or the chat
+database, and never leaves the device.
+
+**Key exchange.** HELLO carries the sender's public key in `pub`.
+When a link's two HELLOs both carried `pub`, each side derives the
+same per-conversation key:
+
+```
+shared  = X25519(my private key, peer public key)
+key     = HKDF-SHA256(shared,
+                      salt = the two user ids, sorted, joined by "|",
+                      info = "campus-connect/conversation-key/v2",
+                      32 bytes)          → AES-256-GCM key
+```
+
+The key is per pair of users — per conversation. Group traffic fans
+out over 1:1 links, so each member's copy is sealed with that
+member's pairwise key. Receivers remember peers' public keys (in the
+same keystore storage) so the fast file paths can seal files to a
+peer whose BLE link is not currently up.
+
+**Sealed payloads.** Once a link has a key, every packet except
+HELLO is sealed before framing:
+
+```
+payload = nonce(12) ‖ AES-256-GCM ciphertext ‖ tag(16)
+```
+
+and travels in frames with version byte **0x02**. The receiver
+reassembles, verifies + decrypts, and only then parses the JSON.
+Anything that fails authentication is dropped silently, like a
+corrupt frame. Once a link is keyed, plaintext packets other than
+HELLO are refused (downgrade guard).
+
+**Interop.** A peer whose HELLO has no `pub` (a pre-M2 build) keeps
+the whole link on plaintext v1 — chats, files and acks all work
+exactly as before, just unencrypted. Two M2 builds always encrypt;
+there is no setting to turn it off.
+
+**Limits, honestly.** Identity keys are static: no forward secrecy
+(a seized, unlocked phone's key could decrypt recorded traffic), and
+public keys are not authenticated (no safety-number / QR pairing
+yet), so an active attacker present at the *first* HELLO exchange
+could man-in-the-middle it. Against the v1 threat — anyone nearby
+passively reading plaintext off the air — v2 is a complete fix.
+Ephemeral ratcheting and key verification are future work.
+
 ## Fast file transfer (v0.10) — out-of-band, not a BLE protocol change
 
 The BLE packets above are unchanged. File bytes now prefer two
@@ -184,12 +245,29 @@ reported as failed, not truncated. Chat text, reactions and all signalling stay 
 Permissions: `NEARBY_WIFI_DEVICES` (API 33+), Wi-Fi state +
 location (API 29–31) — see `docs/ARCHITECTURE.md`.
 
-## Security status (v1)
+**Encryption on the fast paths (M2).** When the sender knows the
+peer's conversation key (a HELLO exchange happened at some point),
+the file bytes are sealed before they move: the sender writes an
+encrypted copy — format `'CCENC1' ‖ baseNonce(12) ‖` per-1 MiB-chunk
+`len(4) ‖ ciphertext ‖ tag(16)`, chunk nonces derived from the base
+nonce — and sends that copy instead. Nearby metadata gains
+`"enc": true`; the Wi-Fi Direct handshake gains `"enc": true` the
+same way. The receiver unseals into the stored file; a payload that
+fails authentication is dropped, never saved. Files to peers whose
+key was never learned still travel unsealed (the pre-M2 posture).
+BLE-path files need no extra work: their packets are sealed by the
+frame layer above.
 
-**Plaintext.** Anyone in radio range running a BLE sniffer can read
-messages. The version byte exists so a future revision can negotiate
-ECDH + AES-GCM per conversation without changing the framing. Do not
-describe v1 as end-to-end encrypted — see `docs/ARCHITECTURE.md` milestones.
+## Security status (v2 / app M2)
+
+**Encrypted by default between M2 builds.** All chat traffic —
+messages, group messages, edits, reactions, acks and BLE file
+packets — is AES-256-GCM sealed with per-conversation keys from an
+X25519 exchange; fast-path file bytes are sealed the same way when
+the peer's key is known. Private keys live in the platform keystore.
+Links to pre-M2 builds remain plaintext v1 (see "Encryption" for the
+interop rule and the honest limits: no forward secrecy, no key
+authentication yet).
 
 ## Test checklist (two physical phones)
 
@@ -220,3 +298,12 @@ describe v1 as end-to-end encrypted — see `docs/ARCHITECTURE.md` milestones.
     Add-members has no flow to gate yet.
 13. Group file: send a file from a group chat → every in-range member
     gets it in the group conversation (not in the 1:1 chat).
+14. Encryption (two M2 phones): chat both ways, react, edit, delete,
+    send a BLE file and a fast-path file — everything arrives intact.
+    With a BLE sniffer (e.g. nRF Sniffer) the post-HELLO frames show
+    version byte 0x02 and unreadable payloads; only HELLO is readable.
+15. Mixed versions: one M2 phone + one pre-M2 phone → chat and files
+    work as before (plaintext v1 on that link).
+16. Tamper: nothing to do by hand — covered by unit tests
+    (`test/m2_crypto_test.dart`: key agreement, tamper rejection,
+    file cipher, v2 framing).

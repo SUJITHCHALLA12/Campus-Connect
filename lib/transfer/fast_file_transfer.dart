@@ -3,12 +3,15 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:cryptography/cryptography.dart' show SecretKey;
 import 'package:device_info_plus/device_info_plus.dart';
 import 'package:flutter/services.dart';
 import 'package:nearby_connections/nearby_connections.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 import '../ble/ble_transport.dart';
+import '../ble/crypto.dart';
 import '../ble/file_transfer.dart';
 import '../core/identity.dart';
 import '../data/chat_repository.dart';
@@ -30,11 +33,16 @@ import '../data/models.dart';
 /// cap, so a big file whose fast paths both fail is reported as
 /// failed rather than silently truncated.
 ///
-/// Trust model: same as the BLE chat — any nearby phone running the
-/// app can connect (Nearby connections are auto-accepted; the
-/// authentication token is NOT verified, matching the plaintext v1
-/// posture). Incoming files are stored in the conversation of the
-/// sender id carried in the transfer metadata.
+/// Trust model: Nearby connections are auto-accepted and the
+/// authentication token is NOT verified — any nearby phone running
+/// the app can connect. Since M2, though, the file bytes themselves
+/// are sealed with the pairwise conversation key (see
+/// [IdentityCrypto]) whenever the peer's public key is known, so a
+/// passive listener — or a wrong phone that accepts the connection —
+/// gets only ciphertext. Peers whose key was never learned (no BLE
+/// HELLO exchange yet) still receive plaintext, the pre-M2 posture.
+/// Incoming files are stored in the conversation of the sender id
+/// carried in the transfer metadata.
 abstract final class FastTransferConfig {
   /// Fast-path cap: 100 MB. Enforced on the sender before any byte
   /// moves. BLE fallback keeps the 1 MB cap (see [FileTransferConfig]).
@@ -193,31 +201,67 @@ class FastFileTransferService {
     MessageKind kind = MessageKind.file,
     void Function(double progress)? onProgress,
   }) async {
-    if (await _tryNearby(
-      peerUserId: peerUserId,
-      filePath: filePath,
-      fileName: fileName,
-      mimeType: mimeType,
-      transferId: transferId,
-      fileSize: fileSize,
-      groupId: groupId,
-      kind: kind,
-      onProgress: onProgress,
-    )) {
-      return true;
+    // M2: when the peer's conversation key is known, the fast paths
+    // carry an AES-GCM-sealed copy of the file (written to a temp
+    // file, streamed in 1 MiB chunks — the original is never loaded
+    // whole). The BLE fallback needs no wrapping here: its packets
+    // are sealed by the transport itself.
+    var sendPath = filePath;
+    var encrypted = false;
+    File? tempEncrypted;
+    final key = await _conversationKeyFor(peerUserId);
+    if (key != null) {
+      try {
+        tempEncrypted = await _tempFile('ccenc_$transferId.enc');
+        await FileCipher.encryptFile(
+          key: key,
+          source: File(filePath),
+          dest: tempEncrypted,
+        );
+        sendPath = tempEncrypted.path;
+        encrypted = true;
+      } catch (_) {
+        // Sealing failed (file vanished, disk full): fall back to the
+        // plaintext fast paths rather than failing the send outright.
+        sendPath = filePath;
+        encrypted = false;
+      }
     }
-    if (await _tryWifiDirect(
-      peerUserId: peerUserId,
-      filePath: filePath,
-      fileName: fileName,
-      mimeType: mimeType,
-      transferId: transferId,
-      fileSize: fileSize,
-      groupId: groupId,
-      kind: kind,
-      onProgress: onProgress,
-    )) {
-      return true;
+    try {
+      if (await _tryNearby(
+        peerUserId: peerUserId,
+        sendPath: sendPath,
+        fileName: fileName,
+        mimeType: mimeType,
+        transferId: transferId,
+        fileSize: fileSize,
+        encrypted: encrypted,
+        groupId: groupId,
+        kind: kind,
+        onProgress: onProgress,
+      )) {
+        return true;
+      }
+      if (await _tryWifiDirect(
+        peerUserId: peerUserId,
+        sendPath: sendPath,
+        fileName: fileName,
+        mimeType: mimeType,
+        transferId: transferId,
+        fileSize: fileSize,
+        encrypted: encrypted,
+        groupId: groupId,
+        kind: kind,
+        onProgress: onProgress,
+      )) {
+        return true;
+      }
+    } finally {
+      if (tempEncrypted != null) {
+        try {
+          await tempEncrypted.delete();
+        } catch (_) {}
+      }
     }
     return _tryBle(
       peerUserId: peerUserId,
@@ -228,6 +272,49 @@ class FastFileTransferService {
       groupId: groupId,
       onProgress: onProgress,
     );
+  }
+
+  /// The M2 conversation key for [peerUserId], or null when it can't
+  /// be derived (keystore unavailable, or we never completed a HELLO
+  /// exchange with this peer). Null → the fast paths send plaintext,
+  /// the pre-M2 posture.
+  Future<SecretKey?> _conversationKeyFor(String peerUserId) async {
+    try {
+      await _ble.crypto.loadOrCreate();
+      return await _ble.crypto.conversationKeyForPeer(
+        myUserId: _identity.userId,
+        peerUserId: peerUserId,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// A scratch file in the app cache for an encrypted copy / a
+  /// decrypted download. Cache (not documents) so the OS may reclaim
+  /// it; callers delete explicitly when done.
+  Future<File> _tempFile(String name) async {
+    final dir = await getTemporaryDirectory();
+    return File('${dir.path}/$name');
+  }
+
+  /// Decrypts a received sealed file into a fresh temp file and
+  /// returns it, or null when decryption fails (wrong key / tampered
+  /// bytes) — the caller then drops the transfer.
+  Future<File?> _decryptReceived({
+    required SecretKey key,
+    required File sealed,
+    required String transferId,
+  }) async {
+    final plain = await _tempFile('ccdec_$transferId.plain');
+    final ok = await FileCipher.decryptFile(key: key, source: sealed, dest: plain);
+    if (!ok) {
+      try {
+        await plain.delete();
+      } catch (_) {}
+      return null;
+    }
+    return plain;
   }
 
   // ─── Nearby Connections ───────────────────────────────────────
@@ -317,11 +404,12 @@ class FastFileTransferService {
 
   Future<bool> _tryNearby({
     required String peerUserId,
-    required String filePath,
+    required String sendPath,
     required String fileName,
     required String mimeType,
     required String transferId,
     required int fileSize,
+    required bool encrypted,
     String? groupId,
     required MessageKind kind,
     void Function(double progress)? onProgress,
@@ -370,7 +458,7 @@ class FastFileTransferService {
       // its payload id (the plugin's documented pattern). The
       // receiver correlates the two by payload id.
       final payloadId = await _nearby
-          .sendFilePayload(endpointId, filePath)
+          .sendFilePayload(endpointId, sendPath)
           .timeout(FastTransferConfig.payloadTimeout);
       final pending = _PendingSend(
         transferId: transferId,
@@ -390,6 +478,8 @@ class FastFileTransferService {
           'senderName': _identity.displayName,
           'ts': DateTime.now().millisecondsSinceEpoch,
           'kind': kind == MessageKind.voice ? 'voice' : 'file',
+          // M2: the FILE payload is AES-GCM sealed (see sendFile).
+          if (encrypted) 'enc': true,
         });
         await _nearby.sendBytesPayload(
           endpointId,
@@ -519,7 +609,33 @@ class FastFileTransferService {
       final copied =
           await _nearby.copyFileAndDeleteOriginal(uri, target);
       if (!copied) return;
-      final size = await File(target).length();
+      var savedPath = target;
+      // M2: unseal sealed payloads before storing. A payload that
+      // fails authentication is dropped, never saved.
+      if (meta['enc'] == true) {
+        final senderId = meta['senderId'] as String? ?? '';
+        final key = await _conversationKeyFor(senderId);
+        if (key == null) return;
+        final plain = await _decryptReceived(
+          key: key,
+          sealed: File(target),
+          transferId: meta['transferId'] as String? ?? '',
+        );
+        if (plain == null) {
+          try {
+            await File(target).delete();
+          } catch (_) {}
+          return;
+        }
+        savedPath = await FileStorage.saveIncomingPath(
+          sourcePath: plain.path,
+          fileName: fileName,
+        );
+        try {
+          await File(target).delete(); // the sealed copy
+        } catch (_) {}
+      }
+      final size = await File(savedPath).length();
       await _repository.saveIncomingFastFile(
         transferId: meta['transferId'] as String? ?? '',
         from: meta['senderId'] as String? ?? '',
@@ -527,7 +643,7 @@ class FastFileTransferService {
         fileName: fileName,
         fileSize: size,
         mimeType: meta['mimeType'] as String? ?? 'application/octet-stream',
-        filePath: target,
+        filePath: savedPath,
         ts: meta['ts'] as int? ?? DateTime.now().millisecondsSinceEpoch,
         groupId: meta['groupId'] as String?,
         kind: meta['kind'] == 'voice' ? MessageKind.voice : MessageKind.file,
@@ -547,11 +663,12 @@ class FastFileTransferService {
 
   Future<bool> _tryWifiDirect({
     required String peerUserId,
-    required String filePath,
+    required String sendPath,
     required String fileName,
     required String mimeType,
     required String transferId,
     required int fileSize,
+    required bool encrypted,
     String? groupId,
     required MessageKind kind,
     void Function(double progress)? onProgress,
@@ -559,11 +676,12 @@ class FastFileTransferService {
     try {
       return await _tryWifiDirectInner(
         peerUserId: peerUserId,
-        filePath: filePath,
+        sendPath: sendPath,
         fileName: fileName,
         mimeType: mimeType,
         transferId: transferId,
         fileSize: fileSize,
+        encrypted: encrypted,
         groupId: groupId,
         kind: kind,
         onProgress: onProgress,
@@ -578,11 +696,12 @@ class FastFileTransferService {
 
   Future<bool> _tryWifiDirectInner({
     required String peerUserId,
-    required String filePath,
+    required String sendPath,
     required String fileName,
     required String mimeType,
     required String transferId,
     required int fileSize,
+    required bool encrypted,
     String? groupId,
     required MessageKind kind,
     void Function(double progress)? onProgress,
@@ -613,10 +732,11 @@ class FastFileTransferService {
           _wifiDirectSends[transferId] = onProgress;
           final ok = await _wifiDirect.invokeMethod('sendFile', {
             'hostIp': host,
-            'filePath': filePath,
+            'filePath': sendPath,
             'fileName': fileName,
             'mimeType': mimeType,
             'groupId': groupId,
+            'enc': encrypted,
             'targetUserId': peerUserId,
             'senderId': _identity.userId,
             'senderName': _identity.displayName,
@@ -649,8 +769,24 @@ class FastFileTransferService {
           final sourcePath = args['path'] as String?;
           if (sourcePath == null || sourcePath.isEmpty) return;
           final fileName = args['fileName'] as String? ?? 'file';
+          // M2: unseal sealed payloads before storing; a payload
+          // that fails authentication is dropped, never saved.
+          var storePath = sourcePath;
+          File? decryptedTemp;
+          if (args['enc'] == true) {
+            final key =
+                await _conversationKeyFor(args['senderId'] as String? ?? '');
+            if (key == null) return;
+            decryptedTemp = await _decryptReceived(
+              key: key,
+              sealed: File(sourcePath),
+              transferId: args['transferId'] as String? ?? '',
+            );
+            if (decryptedTemp == null) return;
+            storePath = decryptedTemp.path;
+          }
           final target = await FileStorage.saveIncomingPath(
-            sourcePath: sourcePath,
+            sourcePath: storePath,
             fileName: fileName,
           );
           await _repository.saveIncomingFastFile(
@@ -658,7 +794,11 @@ class FastFileTransferService {
             from: args['senderId'] as String? ?? '',
             senderName: args['senderName'] as String? ?? '',
             fileName: fileName,
-            fileSize: args['fileSize'] as int? ?? 0,
+            // The Kotlin-reported size counts the sealed bytes when
+            // the payload was encrypted; measure the stored file.
+            fileSize: args['enc'] == true
+                ? await File(target).length()
+                : args['fileSize'] as int? ?? 0,
             mimeType:
                 args['mimeType'] as String? ?? 'application/octet-stream',
             filePath: target,

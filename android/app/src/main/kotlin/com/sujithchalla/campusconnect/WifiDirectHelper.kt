@@ -34,9 +34,10 @@ import kotlin.concurrent.thread
 /// Protocol (one socket per file, sender → receiver):
 /// 1. Handshake: one JSON line: {v, targetUserId, senderId,
 ///    senderName, transferId, fileName, mimeType, groupId, kind,
-///    ts, fileSize}. The receiver closes the socket when
+///    enc, ts, fileSize}. The receiver closes the socket when
 ///    targetUserId != its own user id, so a sender probing
-///    discovered devices lands on the intended peer.
+///    discovered devices lands on the intended peer. `enc` (M2)
+///    marks the bytes as AES-GCM sealed; Dart unseals them.
 /// 2. Exactly fileSize raw bytes.
 /// 3. The receiver saves the file under cacheDir/wifidirect/ and
 ///    reports it to Dart via `onWifiDirectFile`; Dart moves it into
@@ -254,6 +255,7 @@ class WifiDirectHelper(
                     "senderName" to meta.optString("senderName"),
                     "ts" to meta.optLong("ts"),
                     "kind" to meta.optString("kind", "file"),
+                    "enc" to meta.optBoolean("enc", false),
                     "fileSize" to fileSize,
                 ),
             )
@@ -419,6 +421,8 @@ class WifiDirectHelper(
             put("mimeType", call.argument<String>("mimeType"))
             put("groupId", call.argument<String>("groupId"))
             put("kind", call.argument<String>("kind") ?: "file")
+            // M2: the file bytes are AES-GCM sealed when true.
+            put("enc", call.argument<Boolean>("enc") ?: false)
             put("ts", call.argument<Long>("ts") ?: System.currentTimeMillis())
             put("fileSize", file.length())
         }
