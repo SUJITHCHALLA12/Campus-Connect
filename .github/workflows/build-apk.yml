@@ -64,9 +64,9 @@ jobs:
         run: cp build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/campus-connect.apk
 
       - name: Prepare source asset
-      run: git archive --format=zip -o campus-connect-source.zip HEAD
+        run: git archive --format=zip -o campus-connect-source.zip HEAD
                     
-                          - name: Publish to Releases
+      - name: Publish to Releases
         uses: ncipollo/release-action@v1
         with:
           tag: latest
