@@ -63,7 +63,10 @@ jobs:
       - name: Rename APK
         run: cp build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/campus-connect.apk
 
-      - name: Publish to Releases
+            - name: Prepare source asset
+                    run: git archive --format=zip -o campus-connect-source.zip HEAD
+                    
+                          - name: Publish to Releases
         uses: ncipollo/release-action@v1
         with:
           tag: latest
@@ -72,4 +75,4 @@ jobs:
           allowUpdates: true
           replacesArtifacts: true
           makeLatest: true
-          artifacts: "build/app/outputs/flutter-apk/campus-connect.apk"
+          artifacts: "build/app/outputs/flutter-apk/campus-connect.apk,campus-connect-source.zip"
