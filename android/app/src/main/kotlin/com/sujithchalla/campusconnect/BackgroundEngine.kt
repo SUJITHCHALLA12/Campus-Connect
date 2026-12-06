@@ -35,6 +35,24 @@ object BackgroundEngine {
         FlutterEngineCache.getInstance().get(CACHE_ID)
 
     /**
+     * Returns the already-cached engine (if [BackgroundService]
+     * started it headlessly or an earlier [MainActivity] left it
+     * alive) or creates, caches, and returns a fresh UI engine.
+     *
+     * Note: [MainActivity] uses `provideFlutterEngine` with this
+     * helper instead of `getCachedEngineId()`, because FlutterActivity
+     * throws `IllegalStateException` when `getCachedEngineId()` points
+     * to a key that is not yet in [FlutterEngineCache].
+     */
+    fun getOrCreateUiEngine(context: Context): FlutterEngine {
+        cachedEngine()?.let { return it }
+        val appContext = context.applicationContext
+        val engine = FlutterEngine(appContext)
+        FlutterEngineCache.getInstance().put(CACHE_ID, engine)
+        return engine
+    }
+
+    /**
      * Starts the headless Dart engine if none is cached yet.
      * Must be called on the main thread (service / receiver
      * callbacks already are). Failures are swallowed: background

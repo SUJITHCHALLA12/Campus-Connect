@@ -159,11 +159,14 @@ Future<void> backgroundMain() async {
     }
     // Bring the UI up if a view ever attaches to this engine.
     Timer.periodic(const Duration(milliseconds: 500), (timer) {
-      final hasView = PlatformDispatcher.instance.implicitView != null;
-      final resumed =
-          WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+      final hasView = PlatformDispatcher.instance.views.isNotEmpty;
+      final lifecycle = WidgetsBinding.instance.lifecycleState;
+      final resumed = lifecycle == AppLifecycleState.resumed;
       if (hasView || resumed) {
         timer.cancel();
+        if (lifecycle != null) {
+          services.backgroundMode.didChangeAppLifecycleState(lifecycle);
+        }
         runApp(_buildApp(services));
       }
     });
