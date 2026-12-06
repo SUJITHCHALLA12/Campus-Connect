@@ -1,5 +1,6 @@
 package com.sujithchalla.campusconnect
 
+import android.content.Context
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -9,13 +10,12 @@ class MainActivity : FlutterActivity() {
 
     // Background operation (v0.13): the UI shares one cached
     // engine with the background service (see BackgroundEngine).
-    // When the service started the engine headlessly after a
-    // reboot, opening the app attaches to that same engine — one
-    // BLE stack, one database — and its Dart side notices the
-    // view and runs the UI. When no engine is cached, the
-    // framework creates one (default `main` entrypoint) and
-    // caches it under the same id.
-    override fun getCachedEngineId(): String = BackgroundEngine.CACHE_ID
+    // Using provideFlutterEngine (instead of getCachedEngineId)
+    // reuses the cached headless engine if one is already running
+    // and creates + caches a fresh `main` engine on normal cold
+    // launches — getCachedEngineId throws if the cache is empty.
+    override fun provideFlutterEngine(context: Context): FlutterEngine =
+        BackgroundEngine.getOrCreateUiEngine(context)
 
     // Closing the UI must not kill the engine: with background
     // mode on, the engine is what keeps chats alive after the

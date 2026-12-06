@@ -124,7 +124,23 @@ class BackgroundService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        startForegroundWithNotification()
+        try {
+            startForegroundWithNotification()
+        } catch (e: Exception) {
+            // On Android 14+ a connectedDevice foreground service
+            // throws SecurityException if Bluetooth runtime permissions
+            // were revoked, and Android 12+ can throw
+            // ForegroundServiceStartNotAllowedException. Never crash
+            // the app process over a background-service start failure.
+            android.util.Log.w(
+                "CampusConnect",
+                "Failed to promote background service to foreground",
+                e,
+            )
+            isRunning = false
+            stopSelf()
+            return START_NOT_STICKY
+        }
         isRunning = true
         // Revive the Dart side if the process was restarted
         // without it (boot, sticky restart). No-op when the UI's
