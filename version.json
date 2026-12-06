@@ -1,1 +1,5 @@
-{"build":16,"notes":"A fresh, re-verified build of the 0.15.1 features — nothing new, nothing removed. After an 'App not installed' report, the whole release chain was audited end to end (signature, version numbers, package and install checks all verified) and the app was rebuilt as 0.15.2 so the download is a clean new file with a higher version. Everything from 0.15.1 is here: anyone who shares a group with you counts as someone you know, true strangers get the Accept / Reject prompt, and blocking stops everything from that person. Installs over the old app keeping all chats.","version":"0.15.2"}
+{
+  "build": 17,
+  "notes": "Restore build after the 2026-12-06 forensic check. Nothing is lost: this is the full v0.15 line (peer gate with Accept / Reject / Block, group members count as known, blocked-peers list, background mode, M2 encryption) rebuilt as 0.15.3 with a higher version number so it installs cleanly over any earlier copy, keeping all chats. It also follows a fix to the build workflow itself, whose release-serialization block had been inserted with wrong indentation and silently stopped every build after v0.15.2.",
+  "version": "0.15.3"
+}

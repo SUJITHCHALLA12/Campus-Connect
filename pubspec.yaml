@@ -7,7 +7,7 @@ publish_to: 'none'
 # solo rebuild is triggered when the 'latest' release asset must
 # settle on the final tree after batched pushes — concurrent runs
 # race the shared release and the last finisher wins the asset.
-version: 0.15.2+16
+version: 0.15.3+17
 
 environment:
   sdk: ^3.6.0
