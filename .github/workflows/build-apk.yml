@@ -13,16 +13,16 @@ on:
 permissions:
   contents: write
   
-  # Serialize builds (issue #1): the `latest` release is a single
-  # mutable tag whose artifacts each run replaces, so two runs in
-  # flight at once can publish out of order — an older tree's run
-  # finishing last overwrote the release with a stale APK
-  # (observed 2026-12-05, commit c8d9fac). One build at a time for
-  # this workflow; queued runs wait instead of cancelling the
-  # active release build, and the newest queued tree wins.
-  concurrency:
-    group: build-apk-main
-    cancel-in-progress: false
+# Serialize builds (issue #1): the `latest` release is a single
+# mutable tag whose artifacts each run replaces, so two runs in
+# flight at once can publish out of order — an older tree's run
+# finishing last overwrote the release with a stale APK
+# (observed 2026-12-05, commit c8d9fac). One build at a time for
+# this workflow; queued runs wait instead of cancelling the
+# active release build, and the newest queued tree wins.
+concurrency:
+  group: build-apk-main
+  cancel-in-progress: false
 
 jobs:
   build:
