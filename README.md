@@ -3,9 +3,50 @@
 Nearby-first campus messaging over **Bluetooth Low Energy**. No internet, no
 servers, no accounts — open the app near another phone running it and chat.
 
-> **Status:** v0.10 (Android). Messages are currently **plaintext**
-> over the air; per-conversation encryption is a planned milestone, not a
-> claim. See `docs/ARCHITECTURE.md`.
+> **Status:** v0.15.4+18 (Android). See `docs/ARCHITECTURE.md` for the
+> current design and decision log.
+
+## Download
+
+Latest APK: https://github.com/SUJITHCHALLA12/Campus-Connect/releases/download/latest/campus-connect.apk
+
+All releases: https://github.com/SUJITHCHALLA12/Campus-Connect/releases
+
+### Install / update
+
+1. Download `campus-connect.apk` from the link above.
+2. Install it **over** the existing app if you already have Campus Connect
+   (`adb install -r campus-connect.apk` works too).
+3. **Never uninstall first to update** — chats are stored locally on the
+   phone only, and uninstalling wipes them. Same signing key + higher
+   version means the APK updates in place and keeps your chats.
+
+## Features
+
+- **BLE messaging** — 1:1 and group chat over Bluetooth Low Energy, no
+  internet or account needed; messages stored locally in SQLite.
+- **Background auto-connect** — known peers reconnect automatically in the
+  background, with a notification when they come back in range.
+- **Peer gate** — strangers get an accept / reject prompt before they can
+  connect; blocked peers never connect. Group co-members count as known.
+- **File transfer** — image + file sending in 1:1 and group chats. Larger
+  files go over Nearby Connections / Wi-Fi Direct first, with BLE as the
+  fallback for small files (chunked `fileStart` / `fileChunk` / `fileEnd`
+  packets, 1 MB BLE cap). Received files save to the app's documents
+  folder and open with a tap.
+- **Voice notes** — tap-to-record (60 s cap), sent as audio file transfers,
+  with voice-bubble playback.
+- **Message actions** — reply (with quote), react, edit own text (5 min
+  window), copy, forward (labelled), info, delete for me / for everyone.
+- **Per-chat themes**, group photo/owner/permissions, live peer distance
+  (RSSI), tap-to-resend for failed messages, and an in-app update check
+  against `version.json` on main.
+
+## Screenshots
+
+<!-- TODO: add screenshots (home, chat, nearby pairing) -->
+
+_Screenshots coming soon._
 
 ## How it works
 
@@ -18,13 +59,7 @@ arrival, acknowledged, and stored locally in SQLite.
 Full wire spec: [`docs/PROTOCOL.md`](docs/PROTOCOL.md).
 Architecture + decision log: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
-Chats also carry files: the composer has image + file buttons.
-Larger files go over Nearby Connections / Wi-Fi Direct first, with
-BLE as the fallback for small files (chunked `fileStart` /
-`fileChunk` / `fileEnd` packets). Received files save to the app's
-documents folder and open with a tap.
-
-## Quick start (Windows, like your BitLock setup)
+## Build from source
 
 ```bat
 cd Campus-Connect
@@ -41,6 +76,8 @@ Notes:
   the binary wrapper jar is intentionally not committed.
 - `minSdk` is 24 (required by the BLE plugin).
 - Emulators can't do BLE — use physical devices.
+- Updating an existing install: install over it, never uninstall first
+  (chats are local-only — see Install / update above).
 
 ## Project layout
 
@@ -59,10 +96,10 @@ docs/        PROTOCOL.md, ARCHITECTURE.md
 ## Roadmap
 
 1. **M1** — BLE 1:1 chat MVP ✅ (shipped 2026-10-11)
-2. **M1.5 / v0.2** — Aquatic liquid-glass UI redesign ✅ (this):
+2. **M1.5 / v0.2** — Aquatic liquid-glass UI redesign ✅:
    welcome screen, bottom-tab home (Chats / Nearby / Settings), glass
    chat screen. Same BLE core underneath.
-3. **M1.6 / v0.3** — Logo branding + file sharing ✅ (this): app theme
+3. **M1.6 / v0.3** — Logo branding + file sharing ✅: app theme
    and launcher icon from the Campus Connect logo (cyan → violet on
    deep navy), splash loading page → "Dive in" → chats, image + file
    sending over BLE (1 MB cap).
@@ -117,9 +154,16 @@ docs/        PROTOCOL.md, ARCHITECTURE.md
     paths first, with BLE as the fallback for small files (BLE
     keeps its 1 MB cap); chat and signalling stay on BLE. Group
     files fan out per member over the same paths.
-12. **M2** — Privacy: ECDH + AES-GCM per conversation
-13. **M4** — Internet relay for distant users (Supabase project on standby)
-14. **M5** — iOS support
+12. **v0.15** — Peer gate + background presence ✅: background
+    auto-connect to known peers with a notification; strangers get
+    accept / reject, blocked peers never connect, and group
+    co-members count as known to the gate.
+13. **v0.15.4+18** — Launch-crash fix shipped as a distinct build ✅
+    (cached FlutterEngine startup crash + foreground-service guard);
+    installs cleanly over 0.15.3, keeping all chats.
+14. **M2** — Privacy: ECDH + AES-GCM per conversation
+15. **M4** — Internet relay for distant users (Supabase project on standby)
+16. **M5** — iOS support
 
 The app theme follows the logo: cyan → violet gradients on a deep-navy
 background, with the logo on the splash and welcome screens.
