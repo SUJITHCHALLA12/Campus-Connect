@@ -1,5 +1,5 @@
 {
-  "build": 18,
-  "notes": "Version bump so the launch-crash fix merged in PR #2 (cached FlutterEngine startup crash + foreground-service guard) ships as a distinct build that installs cleanly over 0.15.3, keeping all chats. No feature changes.",
-  "version": "0.15.4"
+  "build": 19,
+  "notes": "Distinct build for the PR #11 fixes (BLE permission/disconnect edge cases, message retry with backoff, payload size limits, chat widget tests) so they install cleanly over 0.15.4, keeping all chats. Release candidate for the v0.15.x release: two-phone test pass (#4) still pending before tagging (#6).",
+  "version": "0.15.5"
 }

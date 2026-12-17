@@ -3,7 +3,8 @@
 Nearby-first campus messaging over **Bluetooth Low Energy**. No internet, no
 servers, no accounts — open the app near another phone running it and chat.
 
-> **Status:** v0.15.4+18 (Android). See `docs/ARCHITECTURE.md` for the
+> **Status:** v0.15.5+19 (Android, release candidate —
+> two-phone test pass pending, see issue #4). See `docs/ARCHITECTURE.md` for the
 > current design and decision log.
 
 ## Download
@@ -161,9 +162,16 @@ docs/        PROTOCOL.md, ARCHITECTURE.md
 13. **v0.15.4+18** — Launch-crash fix shipped as a distinct build ✅
     (cached FlutterEngine startup crash + foreground-service guard);
     installs cleanly over 0.15.3, keeping all chats.
-14. **M2** — Privacy: ECDH + AES-GCM per conversation
-15. **M4** — Internet relay for distant users (Supabase project on standby)
-16. **M5** — iOS support
+14. **v0.15.5+19** — BLE edge cases, retry backoff, payload limits
+    (PR #11) shipped as a distinct build over 0.15.4, keeping all
+    chats: permission/Bluetooth-off recovery, disconnect-mid-transfer
+    cleanup, duplicate-HELLO guard, message retry with exponential
+    backoff, text/file payload limits, chat widget tests (71/71
+    local). Release candidate — two-phone pass (#4) pending before
+    the tagged v0.15.x release (#6). See `CHANGELOG.md`.
+15. **M2** — Privacy: ECDH + AES-GCM per conversation
+16. **M4** — Internet relay for distant users (Supabase project on standby)
+17. **M5** — iOS support
 
 The app theme follows the logo: cyan → violet gradients on a deep-navy
 background, with the logo on the splash and welcome screens.
