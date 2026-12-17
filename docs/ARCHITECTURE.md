@@ -141,6 +141,36 @@ deletes the failed row and sends a fresh message with the same
 text / file / reply / forwarded fields — same id is never reused,
 so the peer can never get a duplicate.
 
+**Automatic retry with backoff (issue #8).** A failed text send
+also schedules an outbox retry for that peer: 2 s, 4 s, 8 s,
+16 s, 32 s (±25% jitter, 5 attempts max — `lib/data/message_retry.dart`).
+That rides out a brief disconnect without waiting for the next
+handshake; the link-up flush and tap-to-resend still apply after
+the budget is spent. Deleting the last failed message, blocking
+the peer, or a successful flush cancels the episode. Per-message
+state is the existing `sending / sent / delivered / failed / read`
+status on the bubble.
+
+**Payload limits (issue #9).** `lib/core/payload_limits.dart` is
+the single source of truth: text messages ≤ 3 KiB UTF-8 (fits the
+255-frame cap even at minimum chunk size), files ≤ 1 MiB over BLE
+and ≤ 100 MiB over the fast paths. Composers reject oversized
+text up front with the limit spelled out and the draft kept;
+receivers drop oversized packets whole before storage, and the
+frame reassembler / file receiver cap buffered partials so a
+peer cannot exhaust memory.
+
+**BLE edge cases (issue #5, code side).** Bluetooth toggled off
+or permission revoked mid-session clears links/peers/partial
+transfers and shows a recovery banner (app settings for
+`unauthorized`, Bluetooth settings otherwise); when the radio
+returns, advertising + discovery restart instead of the service
+staying `_running` with a dead scan. A peer disconnect drops its
+partial incoming file at once. Duplicate HELLOs on an established
+link and redelivered message packets are deduplicated (no
+re-flush, no double unread/notification). On-device verification
+of these paths is still the two-phone pass (#4).
+
 **Splash centering.** The splash put a bare `SafeArea` in a `Stack`:
 in a Stack, SafeArea sizes to its content and the Stack pins it
 top-left, so the whole loading page sat left. `Positioned.fill`

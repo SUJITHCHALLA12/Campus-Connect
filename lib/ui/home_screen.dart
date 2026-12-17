@@ -50,6 +50,12 @@ class _HomeScreenState extends State<HomeScreen>
   String _query = '';
   bool _bleStarted = false;
   bool _bluetoothOff = false;
+
+  /// True when a Bluetooth permission was permanently denied
+  /// ("don't ask again") — re-requesting does nothing, so the
+  /// error view offers the app-settings recovery path instead
+  /// of a Try-again loop (issue #5).
+  bool _permissionPermanentlyDenied = false;
   bool _updateChecked = false;
 
   /// Connection-request prompt state (v0.15): the repository
@@ -181,15 +187,21 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   Future<void> _boot() async {
-    final granted = await _ensurePermissions();
-    if (!granted) {
+    final result = await _ensurePermissions();
+    if (!result.granted) {
       setState(() {
         _starting = false;
-        _error =
-            'Bluetooth permissions are needed to find nearby phones.';
+        _permissionPermanentlyDenied = result.permanentlyDenied;
+        _error = result.permanentlyDenied
+            ? 'Bluetooth permission is turned off for Campus '
+                'Connect. Open app settings and allow Bluetooth '
+                'to find nearby phones.'
+            : 'Bluetooth permissions are needed to find nearby '
+                'phones.';
       });
       return;
     }
+    _permissionPermanentlyDenied = false;
 
     // Bluetooth on/off popup: ask before starting BLE, like other
     // apps ask at launch. If Bluetooth is off, offer to turn it on;
@@ -343,7 +355,8 @@ class _HomeScreenState extends State<HomeScreen>
     );
   }
 
-  Future<bool> _ensurePermissions() async {
+  Future<({bool granted, bool permanentlyDenied})>
+      _ensurePermissions() async {
     final requests = <Permission>[
       Permission.bluetoothScan,
       Permission.bluetoothAdvertise,
@@ -356,7 +369,11 @@ class _HomeScreenState extends State<HomeScreen>
       }
     }
     final statuses = await requests.request();
-    return statuses.values.every((s) => s.isGranted || s.isLimited);
+    final granted =
+        statuses.values.every((s) => s.isGranted || s.isLimited);
+    final permanentlyDenied = statuses.values
+        .any((s) => s.isPermanentlyDenied || s.isRestricted);
+    return (granted: granted, permanentlyDenied: permanentlyDenied);
   }
 
   void _showPlusSheet() {
@@ -477,7 +494,16 @@ class _HomeScreenState extends State<HomeScreen>
             child: Column(
               children: [
                 if (_bottom != 0) _header(),
-                if (_bluetoothOff) _bluetoothBanner(),
+                // Reactive (issue #5): also appears when Bluetooth
+                // is toggled off or permission revoked mid-session,
+                // and clears itself when the radio returns. The
+                // _bleStarted guard avoids a flash while the
+                // service is still starting (state unknown).
+                if (_bluetoothOff ||
+                    (_bleStarted &&
+                        context.watch<BleChatService>().btState !=
+                            BluetoothLowEnergyState.poweredOn))
+                  _bluetoothBanner(),
                 _peerRequestBanner(),
                 Expanded(
                   child: _starting
@@ -556,8 +582,15 @@ class _HomeScreenState extends State<HomeScreen>
   /// Slim banner while Bluetooth is off, after the user tapped
   /// "Not now". Tapping it opens Bluetooth settings.
   Widget _bluetoothBanner() {
+    // Permission revoked mid-session reports `unauthorized`:
+    // the recovery is app settings, not the Bluetooth toggle
+    // (issue #5). Anything else non-poweredOn is radio-off.
+    final unauthorized = context.watch<BleChatService>().btState ==
+        BluetoothLowEnergyState.unauthorized;
     return GestureDetector(
-      onTap: _openBluetoothSettings,
+      onTap: unauthorized
+          ? () => openAppSettings()
+          : _openBluetoothSettings,
       child: Container(
         margin: const EdgeInsets.fromLTRB(16, 4, 16, 8),
         padding:
@@ -576,7 +609,11 @@ class _HomeScreenState extends State<HomeScreen>
             const SizedBox(width: 10),
             Expanded(
               child: Text(
-                'Bluetooth is off — nearby chat needs it. Tap to turn on.',
+                unauthorized
+                    ? 'Bluetooth permission is off — nearby chat '
+                        'needs it. Tap to open app settings.'
+                    : 'Bluetooth is off — nearby chat needs it. '
+                        'Tap to turn on.',
                 style: GoogleFonts.dmSans(
                   fontSize: 13,
                   color: CcColors.textSecondary,
@@ -756,6 +793,21 @@ class _HomeScreenState extends State<HomeScreen>
                 style: GoogleFonts.dmSans(
                     color: CcColors.textSecondary),
               ),
+              if (_permissionPermanentlyDenied) ...[
+                const SizedBox(height: 16),
+                GestureDetector(
+                  onTap: () => openAppSettings(),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 28, vertical: 14),
+                    decoration: CcGlass.buttonPrimary(radius: 14),
+                    child: Text('Open app settings',
+                        style: GoogleFonts.nunito(
+                            fontWeight: FontWeight.w700,
+                            color: Colors.white)),
+                  ),
+                ),
+              ],
               const SizedBox(height: 16),
               GestureDetector(
                 onTap: () {

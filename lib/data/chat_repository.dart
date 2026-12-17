@@ -10,6 +10,7 @@ import '../ble/ble_transport.dart';
 import '../ble/peer_gate.dart';
 import '../core/identity.dart';
 import 'group_permissions.dart';
+import 'message_retry.dart';
 import 'models.dart';
 
 /// A stored incoming message, announced for background
@@ -84,6 +85,41 @@ class ChatRepository extends ChangeNotifier {
   /// Peers/groups with an outbox flush currently running, so a
   /// reconnect storm can't flush the same queue twice at once.
   final Set<String> _flushing = {};
+
+  /// Exponential-backoff retries for failed text messages
+  /// (issue #8), keyed by peer user id. See [MessageRetryScheduler].
+  final MessageRetryScheduler _retryScheduler = MessageRetryScheduler();
+
+  /// True while any outbox flush is running. Message deletion
+  /// during a flush must not cancel the retry episode — the
+  /// flush itself deletes and recreates failed rows.
+  bool get _flushInProgress => _flushing.isNotEmpty;
+
+  /// Schedules an automatic backoff retry of the outbox for
+  /// [peerUserId] after a send failure (issue #8). Bounded by
+  /// [RetryBackoff.maxAttempts]; after that the message stays
+  /// failed for manual tap-to-retry / the next link-up flush.
+  void scheduleOutboxRetry(String peerUserId) {
+    if (isBlocked(peerUserId)) return;
+    _retryScheduler.schedule(
+      peerUserId,
+      () => flushOutboxFor(peerUserId),
+    );
+  }
+
+  /// Group variant: a group message flushes via any member's
+  /// link, so schedule a retry against each member.
+  void scheduleGroupOutboxRetry(Iterable<String> memberIds) {
+    for (final memberId in memberIds) {
+      scheduleOutboxRetry(memberId);
+    }
+  }
+
+  /// Cancels pending automatic retries for [peerUserId]
+  /// (permanent disconnect: blocked, or queue drained).
+  void cancelOutboxRetry(String peerUserId) {
+    _retryScheduler.cancel(peerUserId);
+  }
 
   /// Message ids a read receipt has already been sent for this
   /// session, so reopening a chat doesn't re-flood the link.
@@ -196,6 +232,9 @@ class ChatRepository extends ChangeNotifier {
     // automatic version of the tap-to-resend flow.
     _linkUpSub?.cancel();
     _linkUpSub = ble.linkUpEvents.listen((userId) {
+      // A real link-up starts a fresh retry episode: cancel any
+      // backoff timer still counting down and flush now.
+      _retryScheduler.cancel(userId);
       unawaited(flushOutboxFor(userId));
     });
   }
@@ -279,6 +318,9 @@ class ChatRepository extends ChangeNotifier {
       conflictAlgorithm: ConflictAlgorithm.replace,
     );
     await _reloadBlockedPeers();
+    // Blocking is a permanent disconnect: no automatic retries
+    // toward this peer (issue #8).
+    _retryScheduler.cancel(userId);
     _ble?.gate.recordBlock(userId);
     await _ble?.dropPeerLink(userId);
     notifyListeners();
@@ -366,6 +408,7 @@ class ChatRepository extends ChangeNotifier {
     final identity = _identity;
     if (ble == null || identity == null) return;
     if (!_flushing.add(userId)) return;
+    var anyFailure = false;
     try {
       // ── 1:1 text messages for this peer ──
       final rows = await _db.query(
@@ -408,7 +451,10 @@ class ChatRepository extends ChangeNotifier {
         final ok = await ble.sendTo(userId, packet);
         if (!ok) {
           // The link dropped again mid-flush — keep the fresh
-          // copy as failed and stop; the next link-up retries.
+          // copy as failed and stop. A backoff retry is
+          // scheduled below (issue #8); the next link-up also
+          // flushes, whichever comes first.
+          anyFailure = true;
           await markFailed(packet.id);
           break;
         }
@@ -456,6 +502,7 @@ class ChatRepository extends ChangeNotifier {
             if (await ble.sendTo(memberId, packet)) delivered++;
           }
           if (delivered == 0) {
+            anyFailure = true;
             await markFailed(packet.id);
           } else {
             await markDelivered(packet.id);
@@ -465,8 +512,18 @@ class ChatRepository extends ChangeNotifier {
     } catch (_) {
       // A flush failure must never break the link handler chain;
       // whatever remains failed is retried on the next link-up.
+      anyFailure = true;
     } finally {
       _flushing.remove(userId);
+    }
+    if (anyFailure) {
+      // Brief-disconnect accelerator (issue #8): retry with
+      // exponential backoff instead of waiting for the next
+      // handshake. Bounded — see RetryBackoff.maxAttempts.
+      scheduleOutboxRetry(userId);
+    } else {
+      // Queue drained: the episode is over.
+      _retryScheduler.cancel(userId);
     }
   }
 
@@ -567,6 +624,8 @@ class ChatRepository extends ChangeNotifier {
   /// outright; for a known group only when the sender IS the owner,
   /// so a non-owner member cannot spoof a settings change.
   Future<void> saveIncomingGroupMsg(BlePacket packet) async {
+    if (!packet.withinPayloadLimits) return; // issue #9
+    if (await _messageExists(packet.id)) return; // redelivery
     final groupId = packet.groupId;
     if (groupId == null) return;
     var group = groupById(groupId);
@@ -763,6 +822,21 @@ class ChatRepository extends ChangeNotifier {
 
   // ─── Message actions: edit / delete / react ───────────────────
 
+  /// True when a message with [id] is already stored. Rapid
+  /// reconnects can redeliver a packet (issue #5); without this
+  /// check the row insert was ignored but unread counts and
+  /// background notifications fired again for the same message.
+  Future<bool> _messageExists(String id) async {
+    final rows = await _db.query(
+      'messages',
+      columns: ['id'],
+      where: 'id = ?',
+      whereArgs: [id],
+      limit: 1,
+    );
+    return rows.isNotEmpty;
+  }
+
   Future<ChatMessage?> messageById(String id) async {
     final rows = await _db.query(
       'messages',
@@ -810,6 +884,38 @@ class ChatRepository extends ChangeNotifier {
       _messageCache[message.conversationId]
           ?.removeWhere((m) => m.id == id);
       await _refreshSnippet(message.conversationId);
+      // Issue #8: deleting the last failed message in a chat
+      // cancels its automatic retries — there is nothing left
+      // to deliver. Skipped mid-flush, where row deletion is
+      // part of the resend contract, not a user delete.
+      if (!_flushInProgress &&
+          message.direction == MessageDirection.outgoing &&
+          message.status == MessageStatus.failed) {
+        final remaining = await _db.query(
+          'messages',
+          columns: ['id'],
+          where: 'conversation_id = ? AND direction = ? AND '
+              'status = ? AND kind = ? AND deleted = 0',
+          whereArgs: [
+            message.conversationId,
+            MessageDirection.outgoing.index,
+            MessageStatus.failed.index,
+            MessageKind.text.index,
+          ],
+          limit: 1,
+        );
+        if (remaining.isEmpty) {
+          _retryScheduler.cancel(message.conversationId);
+          // Group chats retry via member keys; cancelling the
+          // group id alone would miss them.
+          final group = groupById(message.conversationId);
+          if (group != null) {
+            for (final memberId in group.members.keys) {
+              _retryScheduler.cancel(memberId);
+            }
+          }
+        }
+      }
     }
     notifyListeners();
   }
@@ -836,6 +942,7 @@ class ChatRepository extends ChangeNotifier {
   /// Applies an incoming edit: only the original author may edit, and
   /// only text messages are editable.
   Future<void> applyRemoteEdit(BlePacket packet) async {
+    if (!packet.withinPayloadLimits) return; // issue #9
     final editId = packet.editId;
     if (editId == null || packet.text == null) return;
     final message = await messageById(editId);
@@ -1243,6 +1350,10 @@ class ChatRepository extends ChangeNotifier {
   }
 
   Future<void> saveIncoming(BlePacket packet) async {
+    // Issue #9: never store an oversized incoming message, even
+    // if a future transport path forgets to check.
+    if (!packet.withinPayloadLimits) return;
+    if (await _messageExists(packet.id)) return; // redelivery
     final message = ChatMessage(
       id: packet.id,
       conversationId: packet.from,
@@ -1319,6 +1430,7 @@ class ChatRepository extends ChangeNotifier {
   /// packet carries a known group id, the file lands in that group
   /// conversation; otherwise it lands in the 1:1 chat with the sender.
   Future<void> saveIncomingFile(BlePacket packet) async {
+    if (await _messageExists(packet.id)) return; // redelivery
     // Voice notes travel as file transfers with an audio mime type —
     // they get the voice kind so the UI shows a player bubble.
     final kind = (packet.mimeType ?? '').startsWith('audio/')
@@ -1326,7 +1438,7 @@ class ChatRepository extends ChangeNotifier {
         : MessageKind.file;
     final groupId = packet.groupId;
     final isGroupFile = groupId != null && groupById(groupId) != null;
-    final conversationId = isGroupFile ? groupId! : packet.from;
+    final conversationId = isGroupFile ? groupId : packet.from;
     final message = ChatMessage(
       id: packet.id,
       conversationId: conversationId,
@@ -1344,7 +1456,7 @@ class ChatRepository extends ChangeNotifier {
     await _insertMessage(message);
     if (isGroupFile) {
       await _updateGroupSnippet(
-        groupId: groupId!,
+        groupId: groupId,
         lastMessage: kind == MessageKind.voice
             ? '🎤 Voice message'
             : '📎 ${message.text}',
@@ -1401,6 +1513,7 @@ class ChatRepository extends ChangeNotifier {
     // transport, so the drop happens here, at the repository
     // boundary — a blocked peer's file is never stored.
     if (isBlocked(from)) return;
+    if (await _messageExists(transferId)) return; // redelivery
     // Voice notes travel as file transfers with an audio mime type —
     // they get the voice kind so the UI shows a player bubble.
     final resolvedKind =
@@ -1408,7 +1521,7 @@ class ChatRepository extends ChangeNotifier {
             ? MessageKind.voice
             : MessageKind.file;
     final isGroupFile = groupId != null && groupById(groupId) != null;
-    final conversationId = isGroupFile ? groupId! : from;
+    final conversationId = isGroupFile ? groupId : from;
     final message = ChatMessage(
       id: transferId,
       conversationId: conversationId,
@@ -1426,7 +1539,7 @@ class ChatRepository extends ChangeNotifier {
     await _insertMessage(message);
     if (isGroupFile) {
       await _updateGroupSnippet(
-        groupId: groupId!,
+        groupId: groupId,
         lastMessage: resolvedKind == MessageKind.voice
             ? '🎤 Voice message'
             : '📎 ${message.text}',
@@ -1513,6 +1626,7 @@ class ChatRepository extends ChangeNotifier {
 
   @override
   void dispose() {
+    _retryScheduler.cancelAll();
     _bleSub?.cancel();
     _linkUpSub?.cancel();
     unawaited(_notices.close());

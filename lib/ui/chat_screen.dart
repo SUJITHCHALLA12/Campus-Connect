@@ -15,6 +15,7 @@ import '../ble/file_transfer.dart';
 import '../ble/peer_gate.dart';
 import '../core/constants.dart';
 import '../core/identity.dart';
+import '../core/payload_limits.dart';
 import '../core/theme/chat_theme_store.dart';
 import '../core/theme/chat_themes.dart';
 import '../data/chat_repository.dart';
@@ -50,6 +51,7 @@ class ChatScreen extends StatefulWidget {
 class _ChatScreenState extends State<ChatScreen> {
   final _controller = TextEditingController();
   final _scroll = ScrollController();
+  ChatRepository? _repoRef;
   bool _sending = false;
   ChatMessage? _replyingTo;
   double? _distanceM;
@@ -76,6 +78,13 @@ class _ChatScreenState extends State<ChatScreen> {
 
   /// Suppresses the auto-scroll-to-bottom for one jump-to-message.
   bool _jumpGuard = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // Captured here: dispose() must not look up ancestors.
+    _repoRef = context.read<ChatRepository>();
+  }
 
   @override
   void initState() {
@@ -118,7 +127,7 @@ class _ChatScreenState extends State<ChatScreen> {
     _distanceTimer?.cancel();
     _controller.dispose();
     _scroll.dispose();
-    context.read<ChatRepository>().clearOpen();
+    _repoRef?.clearOpen();
     super.dispose();
   }
 
@@ -149,6 +158,19 @@ class _ChatScreenState extends State<ChatScreen> {
   Future<void> _send() async {
     final text = _controller.text.trim();
     if (text.isEmpty || _sending) return;
+    // Issue #9: reject oversized text up front with the limit
+    // spelled out, and KEEP the draft so nothing is lost. The
+    // old path stored it, failed on the wire, and blamed range.
+    final tooLong = PayloadLimits.textTooLongMessage(text);
+    if (tooLong != null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(tooLong),
+          duration: const Duration(seconds: 4),
+        ),
+      );
+      return;
+    }
     setState(() => _sending = true);
     _controller.clear();
     final replyingTo = _replyingTo;
@@ -176,11 +198,15 @@ class _ChatScreenState extends State<ChatScreen> {
     final ok = await ble.sendTo(widget.peerUserId, packet);
     if (!ok) {
       await repo.markFailed(packet.id);
+      // Issue #8: automatic retry with exponential backoff —
+      // a brief disconnect heals itself; after the attempt
+      // budget the bubble stays failed for tap-to-retry.
+      repo.scheduleOutboxRetry(widget.peerUserId);
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content:
-                Text('Not in range — message kept, not delivered.'),
+            content: Text(
+                'Not in range — message kept, will retry automatically.'),
             duration: Duration(seconds: 2),
           ),
         );
@@ -406,6 +432,8 @@ class _ChatScreenState extends State<ChatScreen> {
       final ok = await ble.sendTo(widget.peerUserId, packet);
       if (!ok) {
         await repo.markFailed(packet.id);
+        repo.cancelOutboxRetry(widget.peerUserId);
+        repo.scheduleOutboxRetry(widget.peerUserId);
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(
@@ -563,6 +591,18 @@ class _ChatScreenState extends State<ChatScreen> {
       ),
     );
     if (newText == null || newText.isEmpty || newText == message.text) {
+      return;
+    }
+    final editTooLong = PayloadLimits.textTooLongMessage(newText);
+    if (editTooLong != null) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(editTooLong),
+            duration: const Duration(seconds: 4),
+          ),
+        );
+      }
       return;
     }
     final identity = context.read<IdentityStore>();
