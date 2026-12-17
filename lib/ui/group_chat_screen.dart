@@ -13,6 +13,7 @@ import '../ble/ble_transport.dart';
 import '../ble/file_transfer.dart';
 import '../core/constants.dart';
 import '../core/identity.dart';
+import '../core/payload_limits.dart';
 import '../data/chat_repository.dart';
 import '../data/models.dart';
 import '../transfer/fast_file_transfer.dart';
@@ -39,6 +40,7 @@ class GroupChatScreen extends StatefulWidget {
 class _GroupChatScreenState extends State<GroupChatScreen> {
   final _controller = TextEditingController();
   final _scroll = ScrollController();
+  ChatRepository? _repoRef;
   bool _sending = false;
   ChatMessage? _replyingTo;
 
@@ -58,6 +60,13 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
   String _searchQuery = '';
   int _searchIndex = 0;
   bool _jumpGuard = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // Captured here: dispose() must not look up ancestors.
+    _repoRef = context.read<ChatRepository>();
+  }
 
   @override
   void initState() {
@@ -86,13 +95,25 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
   void dispose() {
     _controller.dispose();
     _scroll.dispose();
-    context.read<ChatRepository>().clearOpen();
+    _repoRef?.clearOpen();
     super.dispose();
   }
 
   Future<void> _send() async {
     final text = _controller.text.trim();
     if (text.isEmpty || _sending) return;
+    // Issue #9: same up-front size check as the 1:1 composer —
+    // clear limit message, draft kept.
+    final tooLong = PayloadLimits.textTooLongMessage(text);
+    if (tooLong != null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(tooLong),
+          duration: const Duration(seconds: 4),
+        ),
+      );
+      return;
+    }
     final identity = context.read<IdentityStore>();
     final group = _currentGroup();
     if (_isRestricted(group, identity.userId)) {
@@ -142,10 +163,16 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
     }
     if (delivered == 0) {
       await repo.markFailed(packet.id);
+      for (final memberId in group.members.keys) {
+        repo.cancelOutboxRetry(memberId);
+      }
+      repo.scheduleGroupOutboxRetry(group.members.keys);
+      repo.scheduleGroupOutboxRetry(group.members.keys);
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('No members in range — message kept, not delivered.'),
+            content: Text(
+                'No members in range — message kept, will retry automatically.'),
             duration: Duration(seconds: 2),
           ),
         );
@@ -388,6 +415,18 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
       ),
     );
     if (newText == null || newText.isEmpty || newText == message.text) {
+      return;
+    }
+    final editTooLong = PayloadLimits.textTooLongMessage(newText);
+    if (editTooLong != null) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(editTooLong),
+            duration: const Duration(seconds: 4),
+          ),
+        );
+      }
       return;
     }
     final identity = context.read<IdentityStore>();

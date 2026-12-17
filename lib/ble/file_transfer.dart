@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:open_filex/open_filex.dart';
 import 'package:path_provider/path_provider.dart';
 
+import '../core/payload_limits.dart';
 import 'ble_protocol.dart';
 
 /// File sharing over BLE.
@@ -20,8 +21,9 @@ import 'ble_protocol.dart';
 /// so files are capped at 1 MB. Anything bigger is refused with a
 /// snackbar on the sender side before a single byte goes over the air.
 abstract final class FileTransferConfig {
-  /// Maximum file size accepted for transfer (1 MB).
-  static const int maxFileSize = 1024 * 1024;
+  /// Maximum file size accepted for transfer (1 MB). The value
+  /// lives in [PayloadLimits] with every other transport cap.
+  static const int maxFileSize = PayloadLimits.maxBleFileBytes;
 
   /// Raw bytes per `fileChunk` packet.
   /// Max raw bytes per fileChunk packet. 1 KB keeps the base64 JSON
@@ -105,6 +107,7 @@ class _IncomingFile {
   final int ts;
   final String? groupId;
   final Map<int, Uint8List> chunks = {};
+  final DateTime startedAt = DateTime.now();
 
   _IncomingFile({
     required this.fileName,
@@ -146,9 +149,50 @@ class CompletedFile {
 class FileReceiver {
   final Map<String, _IncomingFile> _incoming = {};
 
+  /// In-progress transfers held at once. Each can buffer up to
+  /// [FileTransferConfig.maxFileSize], so an unbounded map is a
+  /// memory-exhaustion hole for a peer that opens transfers and
+  /// never finishes them (issue #9).
+  static const int maxConcurrentTransfers = 8;
+
+  /// Transfers with no completion after this long are dropped,
+  /// freeing their buffered chunks (issue #5: a peer that walks
+  /// out of range mid-transfer must not leak state forever).
+  static const Duration staleAfter = Duration(minutes: 5);
+
+  /// Number of in-progress transfers (tests / diagnostics).
+  int get pendingTransfers => _incoming.length;
+
+  void _pruneStale() {
+    final cutoff = DateTime.now().subtract(staleAfter);
+    _incoming.removeWhere((_, f) => f.startedAt.isBefore(cutoff));
+  }
+
+  /// Drops every partial transfer from [userId] — called when
+  /// that peer's link disconnects, so a half-received file is
+  /// cleaned up at once instead of lingering (issue #5). The
+  /// sender keeps the failed message and can tap to retry.
+  void dropTransfersFrom(String userId) {
+    _incoming.removeWhere((_, f) => f.from == userId);
+  }
+
+  /// Drops all partial transfers (Bluetooth off / service stop).
+  void clear() => _incoming.clear();
+
   void handleStart(BlePacket packet) {
+    _pruneStale();
     if (packet.fileName == null || packet.fileSize == null) return;
-    if (packet.fileSize! > FileTransferConfig.maxFileSize) return;
+    // Negative or oversized declarations are rejected before a
+    // single chunk is buffered (issue #9).
+    if (!PayloadLimits.isFileWithinLimit(packet.fileSize!,
+        fastPath: false)) {
+      return;
+    }
+    // A second start for an id already in flight does not reset
+    // the buffered chunks — that would let a peer restart a
+    // transfer forever and pin the memory.
+    if (_incoming.containsKey(packet.id)) return;
+    if (_incoming.length >= maxConcurrentTransfers) return;
     _incoming[packet.id] = _IncomingFile(
       fileName: packet.fileName!,
       fileSize: packet.fileSize!,
@@ -163,8 +207,17 @@ class FileReceiver {
   void handleChunk(BlePacket packet) {
     final file = _incoming[packet.id];
     if (file == null || packet.seq == null || packet.data == null) return;
+    // Sequence must address a chunk of THIS file, and the chunk
+    // itself must fit the per-chunk cap — otherwise a peer could
+    // buffer far more than the declared file size by sending
+    // out-of-range or oversized chunks (issue #9).
+    final totalChunks =
+        (file.fileSize / FileTransferConfig.chunkBytes).ceil();
+    if (packet.seq! < 0 || packet.seq! >= totalChunks) return;
     try {
-      file.chunks[packet.seq!] = base64Decode(packet.data!);
+      final bytes = base64Decode(packet.data!);
+      if (bytes.length > FileTransferConfig.chunkBytes) return;
+      file.chunks[packet.seq!] = bytes;
     } catch (_) {
       // Corrupt chunk: drop it; the transfer fails completeness at end.
     }

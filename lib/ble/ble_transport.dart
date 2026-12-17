@@ -66,6 +66,13 @@ class PeerLink {
   /// acceptance. See [PeerGate].
   bool heldByGate = false;
 
+  /// True once this link's HELLO handshake completed and the
+  /// link-up event was emitted. A duplicate HELLO on the same
+  /// link (rapid reconnect / handshake retry, issue #5) must
+  /// not re-emit link-up — that would re-flush the outbox and
+  /// re-run admission for a link that never went down.
+  bool handshakeComplete = false;
+
   /// The stranger's HELLO packet, kept while [heldByGate]: the
   /// M2 key exchange runs from it when the user accepts.
   BlePacket? heldHello;
@@ -120,8 +127,12 @@ class BleChatService extends ChangeNotifier {
   /// drop its copy of the request and dismiss the prompt state.
   void Function(String userId)? onPendingPeerResolved;
 
-  final CentralManager _central = CentralManager();
-  final PeripheralManager _peripheral = PeripheralManager();
+  // Lazy: constructing the platform managers throws on platforms
+  // without a BLE implementation (headless widget tests, issue #7).
+  // They are only touched from start()/send paths, never at
+  // construction, so a fake subclass can stand in for tests.
+  late final CentralManager _central = CentralManager();
+  late final PeripheralManager _peripheral = PeripheralManager();
 
   final Map<String, NearbyPeer> _peers = {}; // key: peripheral uuid
   final Map<String, PeerLink> _links = {}; // key: peer shortId
@@ -163,6 +174,15 @@ class BleChatService extends ChangeNotifier {
 
   bool _running = false;
   bool get isRunning => _running;
+
+  /// True while the radio is down (Bluetooth toggled off, or
+  /// permission revoked mid-session — issue #5). Links/peers
+  /// are cleared when it goes down; advertising + discovery
+  /// are restarted when it comes back, because [start] would
+  /// otherwise return early on `_running` and the app would
+  /// never scan or advertise again until force-stopped.
+  bool _radioDown = false;
+  bool get isRadioDown => _radioDown;
 
   BluetoothLowEnergyState _btState = BluetoothLowEnergyState.unknown;
   BluetoothLowEnergyState get btState => _btState;
@@ -224,8 +244,10 @@ class BleChatService extends ChangeNotifier {
     } catch (_) {}
 
     _btState = _central.state;
+    _radioDown = _btState != BluetoothLowEnergyState.poweredOn;
     _subs.add(_central.stateChanged.listen((e) {
       _btState = e.state;
+      _onRadioStateChanged(e.state);
       notifyListeners();
     }));
 
@@ -263,8 +285,7 @@ class BleChatService extends ChangeNotifier {
     _subs.add(_central.discovered.listen(_onDiscovered));
     _subs.add(_central.connectionStateChanged.listen(_onCentralConn));
     _subs.add(_central.characteristicNotified.listen(_onNotified));
-    await _central.startDiscovery(
-        serviceUUIDs: [BleProtocol.serviceUuid]);
+    await _startDiscovery();
 
     _pruneTimer =
         Timer.periodic(AppConstants.peerPruneInterval, (_) => _prunePeers());
@@ -279,9 +300,56 @@ class BleChatService extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Bluetooth toggled off/on or permission revoked/restored
+  /// mid-session (issue #5).
+  ///
+  /// Going down: every link is dead whether the platform
+  /// reports each disconnect or not, so link/peer/partial-
+  /// transfer state is cleared here — no stale "connected"
+  /// peers, no half-received files held in memory, no
+  /// reconnect sweep dialling into a dead radio.
+  ///
+  /// Coming back: advertising and discovery are restarted.
+  /// Without this the service stayed `_running` with a dead
+  /// scan/advertisement and nearby chat never recovered.
+  void _onRadioStateChanged(BluetoothLowEnergyState state) {
+    if (state == BluetoothLowEnergyState.poweredOn) {
+      if (!_radioDown) return;
+      _radioDown = false;
+      if (_running) {
+        unawaited(_startAdvertising());
+        unawaited(_startDiscovery());
+      }
+      return;
+    }
+    if (_radioDown) return;
+    _radioDown = true;
+    _links.clear();
+    _peers.clear();
+    _connecting.clear();
+    _incomingReassemblers.clear();
+    _smoothedRssi.clear();
+    fileReceiver.clear();
+  }
+
+  Future<void> _startDiscovery() async {
+    try {
+      await _central.startDiscovery(
+          serviceUUIDs: [BleProtocol.serviceUuid]);
+    } catch (_) {
+      // Already discovering, or the radio dropped again — the
+      // next state change / sweep retries.
+    }
+  }
+
   Future<void> stop() async {
     if (!_running) return;
     _running = false;
+    _links.clear();
+    _peers.clear();
+    _connecting.clear();
+    _incomingReassemblers.clear();
+    fileReceiver.clear();
     _pruneTimer?.cancel();
     _reconnectTimer?.cancel();
     for (final s in _subs) {
@@ -338,7 +406,7 @@ class BleChatService extends ChangeNotifier {
   /// Only the tie-break winner (larger shortId) initiates, so exactly
   /// one side dials.
   void _retryPendingLinks() {
-    if (!_running) return;
+    if (!_running || _radioDown) return;
     final cutoff = DateTime.now().subtract(const Duration(seconds: 60));
     for (final peer in _peers.values) {
       if (peer.linkUp) continue;
@@ -432,6 +500,7 @@ class BleChatService extends ChangeNotifier {
       // too (their outbox flush keys off receiving our HELLO).
       await _writeToLink(link, _helloPacket());
     }
+    link.handshakeComplete = true;
     if (!_linkUp.isClosed) _linkUp.add(userId);
     notifyListeners();
   }
@@ -461,6 +530,11 @@ class BleChatService extends ChangeNotifier {
   /// link, and its HELLO is refused by the gate.
   Future<void> _teardownLink(PeerLink link) async {
     _links.remove(link.shortId);
+    // Partial incoming file from this peer is cleaned up now,
+    // not left buffered (issue #5). The sender's failed
+    // message offers tap-to-retry.
+    final uid = link.userId;
+    if (uid != null) fileReceiver.dropTransfersFrom(uid);
     for (final peer in _peers.values) {
       if (peer.shortId == link.shortId) peer.linkUp = false;
     }
@@ -555,6 +629,7 @@ class BleChatService extends ChangeNotifier {
   // ------------------------------------------------------- central role TX
 
   Future<void> _connectAsCentral(NearbyPeer peer) async {
+    if (_radioDown) return; // radio off: don't dial into the void
     final pkey = peer.peripheral.uuid.toString();
     if (_connecting.contains(pkey) || _links.containsKey(peer.shortId)) return;
     _connecting.add(pkey);
@@ -627,6 +702,10 @@ class BleChatService extends ChangeNotifier {
       }
       if (dead != null) {
         _links.remove(dead.shortId);
+        final deadUid = dead.userId;
+        if (deadUid != null) {
+          fileReceiver.dropTransfersFrom(deadUid);
+        }
         // Keep the userId → shortId mapping: reconnectTo() needs it
         // to find this peer again. _prunePeers clears it once the
         // peer is gone for good.
@@ -704,6 +783,7 @@ class BleChatService extends ChangeNotifier {
       return;
     }
     if (packet.from == identity.userId) return;
+    if (!packet.withinPayloadLimits) return;
 
     if (link == null) {
       // First contact on this link must be a HELLO carrying the short id.
@@ -772,6 +852,10 @@ class BleChatService extends ChangeNotifier {
       final link = _linkForCentral(ckey);
       if (link != null) {
         _links.remove(link.shortId);
+        final linkUid = link.userId;
+        if (linkUid != null) {
+          fileReceiver.dropTransfersFrom(linkUid);
+        }
         // Keep the userId → shortId mapping (see _onCentralConn):
         // reconnectTo() needs it to find this peer again.
         _incomingReassemblers.remove(ckey);
@@ -798,6 +882,12 @@ class BleChatService extends ChangeNotifier {
       return;
     }
     if (packet.from == identity.userId) return; // ignore our own echo
+
+    // Payload limits (issue #9): an oversized packet is dropped
+    // whole — not stored, not acked. Legitimate senders enforce
+    // the same limits in their composer, so this only fires for
+    // a buggy or hostile peer.
+    if (!packet.withinPayloadLimits) return;
 
     // Downgrade guard: once this link has a conversation key, the
     // only plaintext packet still accepted is HELLO (a handshake
@@ -828,6 +918,11 @@ class BleChatService extends ChangeNotifier {
 
     switch (packet.type) {
       case 'hello':
+        // Duplicate HELLO on an established link (rapid
+        // reconnect / handshake retry, issue #5): admission,
+        // key exchange and the link-up flush already ran for
+        // this link — running them again only duplicates work.
+        if (link.handshakeComplete) break;
         // Peer admission (v0.15), central side: this HELLO is
         // where the peer's identity becomes known (the link was
         // dialled from an advertisement, which carries only the
@@ -850,6 +945,7 @@ class BleChatService extends ChangeNotifier {
         if (!link.encrypted) await _deriveLinkKey(link, packet);
         // The handshake is complete: tell the repository so it can
         // flush any queued outgoing messages for this peer (v0.13).
+        link.handshakeComplete = true;
         final uid = link.userId;
         if (uid != null && !_linkUp.isClosed) _linkUp.add(uid);
         break;

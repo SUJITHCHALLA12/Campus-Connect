@@ -14,6 +14,7 @@ import '../ble/ble_transport.dart';
 import '../ble/crypto.dart';
 import '../ble/file_transfer.dart';
 import '../core/identity.dart';
+import '../core/payload_limits.dart';
 import '../data/chat_repository.dart';
 import '../data/models.dart';
 
@@ -46,7 +47,7 @@ import '../data/models.dart';
 abstract final class FastTransferConfig {
   /// Fast-path cap: 100 MB. Enforced on the sender before any byte
   /// moves. BLE fallback keeps the 1 MB cap (see [FileTransferConfig]).
-  static const int fastMaxFileSize = 100 * 1024 * 1024;
+  static const int fastMaxFileSize = PayloadLimits.maxFastFileBytes;
 
   /// Nearby Connections service id — must match on both phones.
   static const String serviceId = 'com.sujithchalla.campusconnect';

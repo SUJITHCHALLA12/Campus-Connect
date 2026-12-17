@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:bluetooth_low_energy/bluetooth_low_energy.dart';
 import 'package:uuid/uuid.dart';
 
+import '../core/payload_limits.dart';
 import '../data/group_permissions.dart';
 
 /// Wire protocol for the Campus Connect BLE transport.
@@ -523,6 +524,41 @@ class BlePacket {
         ),
       );
 
+  /// True when every size-bearing field is inside
+  /// [PayloadLimits] (issue #9). Checked on receipt before the
+  /// packet is stored, acked or acted on, so an oversized
+  /// message from a buggy/hostile peer is dropped whole —
+  /// never stored, never crashing reassembly or the database.
+  /// Senders enforce the same limits in the composer, with a
+  /// user-visible explanation, so a legitimate peer never
+  /// trips this.
+  bool get withinPayloadLimits {
+    if (name.length > PayloadLimits.maxNameChars) return false;
+    final body = text;
+    if (body != null && !PayloadLimits.isTextWithinLimit(body)) {
+      return false;
+    }
+    final quote = replyToText;
+    if (quote != null && !PayloadLimits.isTextWithinLimit(quote)) {
+      return false;
+    }
+    final roster = members;
+    if (roster != null && roster.length > PayloadLimits.maxGroupMembers) {
+      return false;
+    }
+    final declaredSize = fileSize;
+    if (declaredSize != null &&
+        !PayloadLimits.isFileWithinLimit(declaredSize,
+            fastPath: false)) {
+      return false;
+    }
+    // One base64 file chunk: 1 KiB raw is ~1.4 KB encoded.
+    // Anything much larger is not a chunk this protocol sends.
+    final chunk = data;
+    if (chunk != null && chunk.length > 2048) return false;
+    return true;
+  }
+
   Uint8List encode() => Uint8List.fromList(utf8.encode(jsonEncode(toJson())));
 
   static BlePacket decode(Uint8List bytes) =>
@@ -604,6 +640,17 @@ class _Assembly {
 class FrameReassembler {
   final Map<String, _Assembly> _pending = {};
 
+  /// Partial assemblies held at once per link. Each can buffer
+  /// up to [PayloadLimits.maxPacketBytes], so the map is capped
+  /// (issue #9) — a peer spraying first-frames with random ids
+  /// cannot grow it without bound.
+  static const int maxPendingAssemblies = 64;
+
+  /// Largest legitimate frame: header + the transport's maximum
+  /// 512-byte chunk. Bigger frames are dropped unexamined.
+  static const int maxFrameBytes =
+      BleProtocol.frameHeaderLength + 512;
+
   /// Feeds one received frame. Returns the complete payload once every
   /// chunk of the message has arrived, otherwise null. Frames with an
   /// unknown version byte, or a version that changes mid-message, are
@@ -611,6 +658,7 @@ class FrameReassembler {
   ReassembledPayload? add(Uint8List frame) {
     _prune();
     if (frame.length < BleProtocol.frameHeaderLength) return null;
+    if (frame.length > maxFrameBytes) return null;
     final header = ByteData.sublistView(frame);
     if (header.getUint8(0) != BleProtocol.frameMagic) return null;
     final version = header.getUint8(1);
@@ -626,19 +674,34 @@ class FrameReassembler {
     final index = header.getUint8(11);
     if (total == 0 || index >= total) return null;
 
-    final assembly =
-        _pending.putIfAbsent(key, () => _Assembly(total, version));
+    var assembly = _pending[key];
+    if (assembly == null) {
+      if (_pending.length >= maxPendingAssemblies) {
+        return null; // too many partials already; drop new ones
+      }
+      assembly = _Assembly(total, version);
+      _pending[key] = assembly;
+    }
     if (assembly.total != total || assembly.version != version) {
       return null; // corrupted stream; drop
     }
-    assembly.chunks[index] =
-        frame.sublist(BleProtocol.frameHeaderLength);
+    final chunk = frame.sublist(BleProtocol.frameHeaderLength);
+    final existing = assembly.chunks[index];
+    if (existing != null && existing.length != chunk.length) {
+      // Same index, different size: the stream is corrupt or
+      // two messages collided on the random id. Drop the whole
+      // assembly rather than splicing halves together.
+      _pending.remove(key);
+      return null;
+    }
+    assembly.chunks[index] = chunk;
     if (assembly.chunks.length != total) return null;
 
     _pending.remove(key);
     final out = <int>[];
     for (var i = 0; i < total; i++) {
       out.addAll(assembly.chunks[i]!);
+      if (out.length > PayloadLimits.maxPacketBytes) return null;
     }
     return ReassembledPayload(Uint8List.fromList(out), version);
   }
