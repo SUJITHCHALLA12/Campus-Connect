@@ -3,7 +3,7 @@
 Nearby-first campus messaging over **Bluetooth Low Energy**. No internet, no
 servers, no accounts — open the app near another phone running it and chat.
 
-> **Status:** v0.15.5+19 (Android, release candidate —
+> **Status:** v0.15.6+20 (Android, release candidate —
 > two-phone test pass pending, see issue #4). See `docs/ARCHITECTURE.md` for the
 > current design and decision log.
 

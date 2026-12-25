@@ -1,5 +1,5 @@
 {
-  "build": 19,
-  "notes": "Distinct build for the PR #11 fixes (BLE permission/disconnect edge cases, message retry with backoff, payload size limits, chat widget tests) so they install cleanly over 0.15.4, keeping all chats. Release candidate for the v0.15.x release: two-phone test pass (#4) still pending before tagging (#6).",
-  "version": "0.15.5"
+  "build": 20,
+  "notes": "New bright logo + adaptive launcher icon (18% safe-zone inset, dark navy background, monochrome variant) so the glowing edge no longer clips under circle/squircle launcher masks. Installs over 0.15.5, keeping all chats \u2014 do not uninstall.",
+  "version": "0.15.6"
 }
