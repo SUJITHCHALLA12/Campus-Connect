@@ -1,13 +1,15 @@
 name: campus_connect
 description: Campus Connect — nearby-first campus messaging over Bluetooth Low Energy.
 publish_to: 'none'
-# Versioning: one bump per milestone (0.15.5+19 = PR #11 BLE
-# edge cases, retry backoff, payload limits, widget tests). The Build APK workflow watches this file (docs-only
-# pushes don't trigger it), so a comment touch here is also how a
-# solo rebuild is triggered when the 'latest' release asset must
-# settle on the final tree after batched pushes — concurrent runs
-# race the shared release and the last finisher wins the asset.
-version: 0.15.5+19
+# Versioning: one bump per milestone (0.15.6+20 = new logo +
+# adaptive launcher icon with safe-zone inset, installs over
+# 0.15.5 keeping chats). The Build APK workflow watches this
+# file (docs-only pushes don't trigger it), so a comment touch
+# here is also how a solo rebuild is triggered when the
+# 'latest' release asset must settle on the final tree after
+# batched pushes — concurrent runs race the shared release and
+# the last finisher wins the asset.
+version: 0.15.6+20
 
 environment:
   sdk: ^3.6.0
@@ -61,6 +63,22 @@ dev_dependencies:
   flutter_test:
     sdk: flutter
   flutter_lints: ^5.0.0
+  flutter_launcher_icons: ^0.14.0
+
+# Adaptive launcher icon: foreground inset 18% keeps the logo's
+# glowing edge inside the 66dp safe zone so launcher masks
+# (circle/squircle) never clip it. Background matches the
+# logo's dark navy corners. Regenerate with:
+#   dart run flutter_launcher_icons
+flutter_launcher_icons:
+  android: "ic_launcher"
+  ios: false
+  image_path: "assets/icon/campus_connect_full.png"
+  min_sdk_android: 21
+  adaptive_icon_background: "#06091D"
+  adaptive_icon_foreground: "assets/icon/campus_connect_foreground.png"
+  adaptive_icon_foreground_inset: 18
+  adaptive_icon_monochrome: "assets/icon/campus_connect_foreground.png"
 
 flutter:
   uses-material-design: true
